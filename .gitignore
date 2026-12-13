@@ -30,3 +30,6 @@ output/worktrees/
 output/patches/
 output/repomap.md
 output/runs-summary.md
+
+# 运行期产物：input/ 下的临时任务书同样不入库
+input/
