@@ -14,12 +14,23 @@ param(
     [string]$Mode = "workspace-write",
 
     # 可选：跳过中文占位符检查（默认关闭）。仅用于校验 templates/*.template.md 自身。
-    [switch]$AllowPlaceholders
+    [switch]$AllowPlaceholders,
+
+    # 可选：任务书行数软上限（默认 150 行）；超限默认仅 WARN，不改变 exit code。
+    [ValidateRange(20, 5000)]
+    [int]$MaxLines = 150,
+
+    # 可选：行数超过 -MaxLines 时记录 FAIL 并拦截。
+    [switch]$StrictSize,
+
+    # 可选：缺少或为空的「# 回执要求」记录 FAIL 并拦截。
+    [switch]$StrictReceipt
 )
 
 $ErrorActionPreference = "Stop"
 
 $results = New-Object 'System.Collections.Generic.List[object]'
+$warnings = New-Object 'System.Collections.Generic.List[string]'
 
 function Add-CheckResult {
     param(
@@ -31,6 +42,13 @@ function Add-CheckResult {
         Ok      = $Ok
         Message = $Message
     })
+}
+
+# 记录不参与 exit code 的告警，默认仅在摘要后打印明细。
+function Add-WarnResult {
+    param([string]$Message)
+
+    $warnings.Add($Message)
 }
 
 function Resolve-FullPath {
@@ -160,6 +178,16 @@ if ($fileExists) {
 if ($canAnalyze) {
     $lines = @($content -split '\r\n|\n|\r')
 
+    # 体积门禁：默认仅 WARN，传 -StrictSize 才计入 FAIL。
+    $lineCount = $lines.Count
+    if ($lineCount -le $MaxLines) {
+        Add-CheckResult -Ok $true -Message ("行数体积在软上限内（" + $lineCount + " <= " + $MaxLines + " 行）")
+    } elseif ($StrictSize) {
+        Add-CheckResult -Ok $false -Message ("任务书体积超限（" + $lineCount + " > " + $MaxLines + " 行），-StrictSize 已拦截，请精简上下文包")
+    } else {
+        Add-WarnResult ("任务书体积超过软上限（" + $lineCount + " > " + $MaxLines + " 行），建议精简；如需拦截请传 -StrictSize")
+    }
+
     $requiredSections = @("任务目标", "允许改动文件白名单", "禁止触碰边界")
     foreach ($sectionTitle in $requiredSections) {
         $section = Get-SectionInfo -Lines $lines -Title $sectionTitle
@@ -269,6 +297,18 @@ if ($canAnalyze) {
         Add-CheckResult -Ok $false -Message ("缺少验收/输出章节，Mode=" + $Mode + " 需包含: " + $acceptanceHint)
     }
 
+    # 回执要求：默认缺失/为空仅 WARN，传 -StrictReceipt 才计入 FAIL。
+    $receiptSection = Get-SectionInfo -Lines $lines -Title "回执要求"
+
+    if (($receiptSection.Found) -and ($receiptSection.HasBody)) {
+        Add-CheckResult -Ok $true -Message "章节存在: # 回执要求"
+        Add-CheckResult -Ok $true -Message "章节正文非空: # 回执要求"
+    } elseif ($StrictReceipt) {
+        Add-CheckResult -Ok $false -Message ("缺少或为空的回执要求章节，-StrictReceipt 已拦截；请补充精简回执约定 -> # 回执要求")
+    } else {
+        Add-WarnResult ("缺少或为空的回执要求章节，建议补充精简回执约定 -> # 回执要求")
+    }
+
     # 占位符检查：传 -AllowPlaceholders 时整体跳过（用于校验 templates/*.template.md 自身）。
     if (-not $AllowPlaceholders) {
         # 1) 提醒类文本：只匹配明确的“待替换/未替换”提醒。
@@ -363,9 +403,14 @@ if ($canAnalyze) {
 }
 
 $failCount = @($results | Where-Object { -not $_.Ok }).Count
+$warnCount = $warnings.Count
 
 if ($failCount -eq 0) {
-    Write-Output ("[PASS] 任务书校验通过（Mode=" + $Mode + "）")
+    if ($warnCount -gt 0) {
+        Write-Output ("[PASS] 任务书校验通过（Mode=" + $Mode + "）；" + $warnCount + " 项 [WARN] 不拦截，exit 0")
+    } else {
+        Write-Output ("[PASS] 任务书校验通过（Mode=" + $Mode + "）")
+    }
 } else {
     Write-Output ("[FAIL] 任务书校验失败：" + $failCount + " 项不通过（Mode=" + $Mode + "）")
 }
@@ -376,6 +421,10 @@ foreach ($item in $results) {
     } else {
         Write-Output ("  [FAIL] " + $item.Message)
     }
+}
+
+foreach ($warning in $warnings) {
+    Write-Output ("  [WARN] " + $warning)
 }
 
 Write-Output ("  文件: " + $fullPath)

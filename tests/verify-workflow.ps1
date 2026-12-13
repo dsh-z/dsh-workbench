@@ -2,7 +2,7 @@
 # 反重力指挥 DSH 规范工作台 · 自动化校验（Windows PowerShell 5.1 兼容）
 # 本文件必须保存为 UTF-8 with BOM，否则 PS 5.1 会把中文注释解析成乱码并报语法错误。
 #
-# 覆盖 11 项断言：
+# 覆盖 17 项断言：
 #   Case 1  scripts/*.ps1 与 tests/*.ps1 均为 UTF-8 BOM 且可被 PS 5.1 解析器解析
 #   Case 2  .dsh-project 存在、首行非空且长度 <= 60
 #   Case 3  validate-brief.ps1 对两份模板（workspace-write / read-only）传入 -AllowPlaceholders 后均返回 0
@@ -14,6 +14,12 @@
 #   Case 9  new-brief.ps1 在临时目录生成 scout 任务书、-Goal 生效、重名未加 -Force 时返回非 0
 #   Case 10 dispatch-batch.ps1 写隔离预检（无冲突 DryRun 放行 / 冲突 DryRun 拦截）
 #   Case 11 dispatch-dsh.ps1 非零退出码中文诊断（桩 exit 53 网关提示 / 桩 exit 125 熔断与升级重跑预览）
+#   Case 12 dispatch-dsh.ps1 回执蒸馏与日志落盘（final 回执 / Token 统计 / 噪音剔除 / 归档三件套）
+#   Case 13 build-repomap.ps1 骨架地图生成与预算上限（-MaxLines 截断）
+#   Case 14 validate-brief.ps1 体积软告警 / 严格门禁与 new-brief.ps1 -ContextFrom 注入
+#   Case 15 dispatch-dsh.ps1 派发账本与两败自动熔断（exit 126 / -ResetCircuit 放行）
+#   Case 16 verify-delivery.ps1 两阶段交付验收与 run-compact-cmd.ps1 命令降噪封装
+#   Case 17 dispatch-batch.ps1 批量 -UseWorktree -DryRun 预览与 summarize-runs.ps1 账本汇总
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
@@ -24,7 +30,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-$script:CaseTotal = 11
+$script:CaseTotal = 17
 $script:CasePassed = 0
 $script:CaseFailed = 0
 
@@ -1013,14 +1019,17 @@ exit __EXIT_CODE__
     $tempBrief = New-TempBriefFile -Content $briefContent -Prefix 'dsh-brief-diag'
     $stub53 = Join-Path $env:TEMP ('dsh-watch-stub-53-' + [guid]::NewGuid().ToString('N') + '.ps1')
     $stub125 = Join-Path $env:TEMP ('dsh-watch-stub-125-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $tmpOut = Join-Path $env:TEMP ('dsh-diag-out-' + [guid]::NewGuid().ToString('N'))
     $ok = $false
 
     try {
         $utf8Bom = New-Object System.Text.UTF8Encoding($true)
         [System.IO.File]::WriteAllText($stub53, ($stubTemplate.Replace('__EXIT_CODE__', '53')), $utf8Bom)
         [System.IO.File]::WriteAllText($stub125, ($stubTemplate.Replace('__EXIT_CODE__', '125')), $utf8Bom)
+        [void][System.IO.Directory]::CreateDirectory($tmpOut)
         Write-Detail ('[INFO] 临时任务书: ' + [System.IO.Path]::GetFileName($tempBrief))
         Write-Detail ('[INFO] 桩脚本: ' + [System.IO.Path]::GetFileName($stub53) + ' / ' + [System.IO.Path]::GetFileName($stub125))
+        Write-Detail ('[INFO] 临时输出根目录: ' + $tmpOut)
 
         $allOk = $true
 
@@ -1031,7 +1040,8 @@ exit __EXIT_CODE__
             '-File', $dispatchPath,
             '-PromptFile', $tempBrief,
             '-Title', '诊断桩53',
-            '-WatchScript', $stub53
+            '-WatchScript', $stub53,
+            '-OutputRoot', $tmpOut
         )
         $result53 = Invoke-PowerShellChild -ArgumentList $args53
 
@@ -1056,7 +1066,8 @@ exit __EXIT_CODE__
             '-File', $dispatchPath,
             '-PromptFile', $tempBrief,
             '-Title', '诊断桩125',
-            '-WatchScript', $stub125
+            '-WatchScript', $stub125,
+            '-OutputRoot', $tmpOut
         )
         $result125 = Invoke-PowerShellChild -ArgumentList $args125
 
@@ -1102,10 +1113,1033 @@ exit __EXIT_CODE__
         Remove-TempBriefFile -Path $tempBrief
         Remove-TempBriefFile -Path $stub53
         Remove-TempBriefFile -Path $stub125
-        Write-Detail '[INFO] 临时任务书与桩脚本已清理'
+        if ([System.IO.Directory]::Exists($tmpOut)) {
+            try {
+                [System.IO.Directory]::Delete($tmpOut, $true)
+            } catch {
+                Write-Detail ('[WARN] 临时输出目录清理失败: ' + $_.Exception.Message)
+            }
+        }
+        Write-Detail '[INFO] 临时任务书、桩脚本与输出目录已清理'
     }
 
     Write-CaseVerdict -Index 11 -Title $title -Ok $ok
+}
+
+# ---------------------------------------------------------------- Case 12
+
+function Test-Case12 {
+    $title = '回执蒸馏与日志落盘（final 回执 / Token 统计 / 噪音剔除 / 归档三件套）'
+    Write-CaseHeader -Index 12 -Title $title
+
+    $dispatchPath = Join-Path $repoRoot 'scripts\dispatch-dsh.ps1'
+    if (-not [System.IO.File]::Exists($dispatchPath)) {
+        Write-Detail ('[FAIL] 派发脚本不存在: ' + $dispatchPath)
+        Write-CaseVerdict -Index 12 -Title $title -Ok $false
+        return
+    }
+
+    $briefContent = @'
+# 任务目标
+
+验证回执蒸馏与日志落盘。
+
+# 允许改动文件白名单
+
+无改动（只读侦察）。
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md` 与 `docs/`。
+- 严禁创建、删除或重命名任何文件。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    $stubContent = @'
+[CmdletBinding()]
+param(
+    [string]$PromptFile,
+    [string]$Title,
+    [string]$WorkDir,
+    [string]$Mode,
+    [string]$Project,
+    [string]$Provider,
+    [string]$Model,
+    [string]$ReasoningEffort,
+    [string]$TimeoutSec
+)
+
+$noise = 'NOISE-SHOULD-NOT-APPEAR-' + ('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' * 60)
+Write-Output ('{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"' + $noise + '"}]}')
+Write-Output '{"type":"step_end","usage":{"inputTokens":123,"outputTokens":45,"cacheReadTokens":6}}'
+Write-Output '{"type":"final","text":"RECEIPT-MARKER-DELIVERY-RECEIPT","reason":"complete"}'
+exit 0
+'@
+
+    $tmpOut = Join-Path $env:TEMP ('dsh-distill-out-' + [guid]::NewGuid().ToString('N'))
+    $tempBrief = $null
+    $stub = $null
+    $ok = $false
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory($tmpOut)
+        $tempBrief = New-TempBriefFile -Content $briefContent -Prefix 'dsh-brief-distill'
+        $stub = Join-Path $env:TEMP ('dsh-distill-stub-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText($stub, $stubContent, $utf8Bom)
+
+        $childArgs = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case12-distill',
+            '-WatchScript', $stub,
+            '-OutputRoot', $tmpOut
+        )
+        $result = Invoke-PowerShellChild -ArgumentList $childArgs
+
+        $allOk = $true
+
+        if ($result.ExitCode -eq 0) {
+            Write-Detail '[PASS] 派发返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 派发返回 exit ' + $result.ExitCode + '（预期 0）')
+        }
+
+        if (Test-TextContains -Text $result.Output -Expected 'RECEIPT-MARKER-DELIVERY-RECEIPT') {
+            Write-Detail '[PASS] 输出包含 final 回执文本（RECEIPT-MARKER-DELIVERY-RECEIPT）'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未包含 final 回执文本'
+        }
+
+        if (Test-TextContains -Text $result.Output -Expected 'Token:') {
+            Write-Detail '[PASS] 输出包含 Token: 统计'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未包含 Token: 统计'
+        }
+
+        if (Test-TextContains -Text $result.Output -Expected 'NOISE-SHOULD-NOT-APPEAR') {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出包含中间噪音文本（应被蒸馏剔除）'
+        } else {
+            Write-Detail '[PASS] 输出未包含中间噪音文本'
+        }
+
+        $briefCount = @(Get-ChildItem -Path $tmpOut -Recurse -Filter 'brief.md' -File).Count
+        $rawCount = @(Get-ChildItem -Path $tmpOut -Recurse -Filter 'raw.log' -File).Count
+        $receiptCount = @(Get-ChildItem -Path $tmpOut -Recurse -Filter 'receipt.md' -File).Count
+
+        if (($briefCount -ge 1) -and ($rawCount -ge 1) -and ($receiptCount -ge 1)) {
+            Write-Detail '[PASS] 归档目录已生成 brief.md / raw.log / receipt.md'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 归档三件套缺失（brief=' + $briefCount + ' raw=' + $rawCount + ' receipt=' + $receiptCount + '）')
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($result.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('       ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ($null -ne $tempBrief) {
+            Remove-TempBriefFile -Path $tempBrief
+        }
+        if ($null -ne $stub) {
+            Remove-TempBriefFile -Path $stub
+        }
+        if ([System.IO.Directory]::Exists($tmpOut)) {
+            try {
+                [System.IO.Directory]::Delete($tmpOut, $true)
+            } catch {
+            }
+        }
+        Write-Detail '[INFO] 临时产物已清理'
+    }
+
+    Write-CaseVerdict -Index 12 -Title $title -Ok $ok
+}
+
+# ---------------------------------------------------------------- Case 13
+
+function Test-Case13 {
+    $title = '骨架地图生成与预算上限（-MaxLines 截断）'
+    Write-CaseHeader -Index 13 -Title $title
+
+    $mapPath = Join-Path $repoRoot 'scripts\build-repomap.ps1'
+    if (-not [System.IO.File]::Exists($mapPath)) {
+        Write-Detail ('[FAIL] 骨架地图脚本不存在: ' + $mapPath)
+        Write-CaseVerdict -Index 13 -Title $title -Ok $false
+        return
+    }
+
+    $tmpMap = Join-Path $env:TEMP ('dsh-repomap-' + [guid]::NewGuid().ToString('N') + '.md')
+    $ok = $false
+
+    try {
+        $childArgs = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $mapPath,
+            '-OutFile', $tmpMap,
+            '-MaxLines', '60'
+        )
+        $result = Invoke-PowerShellChild -ArgumentList $childArgs
+
+        $allOk = $true
+
+        if ($result.ExitCode -eq 0) {
+            Write-Detail '[PASS] 生成返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 生成返回 exit ' + $result.ExitCode + '（预期 0）')
+        }
+
+        if ([System.IO.File]::Exists($tmpMap)) {
+            Write-Detail '[PASS] 地图文件已生成'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 地图文件未生成'
+        }
+
+        if ([System.IO.File]::Exists($tmpMap)) {
+            $mapLines = @([System.IO.File]::ReadAllLines($tmpMap, [System.Text.Encoding]::UTF8))
+            if ($mapLines.Count -le 60) {
+                Write-Detail ('[PASS] 行数 ' + $mapLines.Count + ' <= 60')
+            } else {
+                $allOk = $false
+                Write-Detail ('[FAIL] 行数 ' + $mapLines.Count + ' > 60')
+            }
+
+            $mapText = [System.IO.File]::ReadAllText($tmpMap, [System.Text.Encoding]::UTF8)
+            if (Test-TextContains -Text $mapText -Expected 'dispatch-dsh.ps1') {
+                Write-Detail '[PASS] 地图包含 dispatch-dsh.ps1'
+            } else {
+                $allOk = $false
+                Write-Detail '[FAIL] 地图未包含 dispatch-dsh.ps1'
+            }
+
+            if (Test-TextContains -Text $mapText -Expected 'function') {
+                Write-Detail '[PASS] 地图包含 function 符号'
+            } else {
+                $allOk = $false
+                Write-Detail '[FAIL] 地图未包含 function 符号'
+            }
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($result.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('       ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ([System.IO.File]::Exists($tmpMap)) {
+            try {
+                [System.IO.File]::Delete($tmpMap)
+            } catch {
+            }
+        }
+    }
+
+    Write-CaseVerdict -Index 13 -Title $title -Ok $ok
+}
+
+# ---------------------------------------------------------------- Case 14
+
+function Test-Case14 {
+    $title = '体积软告警 / 严格门禁 / -ContextFrom 上下文注入'
+    Write-CaseHeader -Index 14 -Title $title
+
+    $validatorPath = Join-Path $repoRoot 'scripts\validate-brief.ps1'
+    $generatorPath = Join-Path $repoRoot 'scripts\new-brief.ps1'
+    if ((-not [System.IO.File]::Exists($validatorPath)) -or (-not [System.IO.File]::Exists($generatorPath))) {
+        Write-Detail '[FAIL] validate-brief.ps1 或 new-brief.ps1 不存在'
+        Write-CaseVerdict -Index 14 -Title $title -Ok $false
+        return
+    }
+
+    $tempBrief = $null
+    $tmpCtx = $null
+    $tmpDir = $null
+    $ok = $false
+
+    try {
+        $padding = New-Object 'System.Collections.Generic.List[string]'
+        for ($i = 1; $i -le 30; $i++) {
+            $padding.Add('- 体积填充行 ' + $i + '：本行仅用于撑大任务书行数，确保超过软上限。')
+        }
+
+        $briefLines = @(
+            '# 任务目标',
+            '',
+            '验证体积软告警与严格门禁拦截。'
+        )
+        $briefLines = $briefLines + $padding.ToArray()
+        $briefLines = $briefLines + @(
+            '',
+            '# 允许改动文件白名单',
+            '',
+            '- `tests/verify-workflow.ps1`',
+            '',
+            '# 禁止触碰边界',
+            '',
+            '- 严禁修改 `README.md`、`docs/` 与 `templates/`。',
+            '',
+            '# 指定验收命令',
+            '',
+            '在 `d:\Workspaces\反重力指挥dsh` 执行：',
+            '',
+            '```powershell',
+            'Get-ChildItem tests -File',
+            '```'
+        )
+
+        $tempBrief = New-TempBriefFile -Content ($briefLines -join "`r`n") -Prefix 'dsh-brief-size'
+
+        $allOk = $true
+
+        # 1) 体积软告警：-MaxLines 20 默认仅 WARN，exit 0。
+        $softArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $validatorPath,
+            '-PromptFile', $tempBrief,
+            '-Mode', 'workspace-write',
+            '-MaxLines', '20'
+        )
+        $soft = Invoke-PowerShellChild -ArgumentList $softArgs
+        if (($soft.ExitCode -eq 0) -and (Test-TextContains -Text $soft.Output -Expected '[WARN]')) {
+            Write-Detail '[PASS] 超 25 行默认返回 exit 0 且含 [WARN]'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 超 25 行软告警断言失败（exit=' + $soft.ExitCode + '）')
+        }
+
+        # 2) -StrictSize 严格门禁：返回非 0。
+        $strictSizeArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $validatorPath,
+            '-PromptFile', $tempBrief,
+            '-Mode', 'workspace-write',
+            '-MaxLines', '20',
+            '-StrictSize'
+        )
+        $strictSize = Invoke-PowerShellChild -ArgumentList $strictSizeArgs
+        if ($strictSize.ExitCode -ne 0) {
+            Write-Detail ('[PASS] -StrictSize 返回 exit ' + $strictSize.ExitCode + '（预期非 0）')
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] -StrictSize 仍返回 exit 0（未拦截超限体积）'
+        }
+
+        # 3) 缺少「# 回执要求」默认仅 WARN，exit 0。
+        $receiptSoftArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $validatorPath,
+            '-PromptFile', $tempBrief,
+            '-Mode', 'workspace-write'
+        )
+        $receiptSoft = Invoke-PowerShellChild -ArgumentList $receiptSoftArgs
+        if (($receiptSoft.ExitCode -eq 0) -and (Test-TextContains -Text $receiptSoft.Output -Expected '[WARN]')) {
+            Write-Detail '[PASS] 缺少「# 回执要求」默认返回 exit 0 且含 [WARN]'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 缺少「# 回执要求」默认断言失败（exit=' + $receiptSoft.ExitCode + '）')
+        }
+
+        # 4) -StrictReceipt 严格门禁：返回非 0。
+        $strictReceiptArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $validatorPath,
+            '-PromptFile', $tempBrief,
+            '-Mode', 'workspace-write',
+            '-StrictReceipt'
+        )
+        $strictReceipt = Invoke-PowerShellChild -ArgumentList $strictReceiptArgs
+        if ($strictReceipt.ExitCode -ne 0) {
+            Write-Detail ('[PASS] -StrictReceipt 返回 exit ' + $strictReceipt.ExitCode + '（预期非 0）')
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] -StrictReceipt 仍返回 exit 0（未拦截缺失回执要求）'
+        }
+
+        # 5) -ContextFrom 注入：70 行上下文 → 前 60 行 + 截断省略提示。
+        $tmpDir = Join-Path $env:TEMP ('dsh-brief-ctx-' + [guid]::NewGuid().ToString('N'))
+        [void][System.IO.Directory]::CreateDirectory($tmpDir)
+        $tmpCtx = Join-Path $env:TEMP ('dsh-ctx-' + [guid]::NewGuid().ToString('N') + '.txt')
+        $ctxLines = New-Object 'System.Collections.Generic.List[string]'
+        for ($i = 1; $i -le 70; $i++) {
+            $ctxLines.Add('上下文行 ' + $i + '：这是用于验证 -ContextFrom 截断注入的填充内容。')
+        }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmpCtx, ($ctxLines -join "`r`n"), $utf8NoBom)
+
+        $ctxArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $generatorPath,
+            '-Type', 'task',
+            '-Name', 'ctx-test',
+            '-OutDir', $tmpDir,
+            '-ContextFrom', $tmpCtx
+        )
+        $ctxResult = Invoke-PowerShellChild -ArgumentList $ctxArgs
+
+        if ($ctxResult.ExitCode -eq 0) {
+            Write-Detail '[PASS] new-brief.ps1 -ContextFrom 返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] new-brief.ps1 -ContextFrom 返回 exit ' + $ctxResult.ExitCode + '（预期 0）')
+        }
+
+        $generated = @(Get-ChildItem -Path $tmpDir -Filter '*-ctx-test.md' -File)
+        if ($generated.Count -eq 1) {
+            $genText = [System.IO.File]::ReadAllText($generated[0].FullName, [System.Text.Encoding]::UTF8)
+            $genText = $genText.TrimStart([char]0xFEFF)
+            if ((Test-TextContains -Text $genText -Expected '# 上下文包') -and
+                (Test-TextContains -Text $genText -Expected '已省略后续内容')) {
+                Write-Detail '[PASS] 生成文件含「# 上下文包」与截断省略提示'
+            } else {
+                $allOk = $false
+                Write-Detail '[FAIL] 生成文件未含「# 上下文包」或截断省略提示'
+            }
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 未生成唯一 ctx-test 任务书（匹配 ' + $generated.Count + ' 个）')
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($soft.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [soft]  ' + $line.Trim())
+            }
+            foreach ($line in @(($strictSize.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [size]  ' + $line.Trim())
+            }
+            foreach ($line in @(($strictReceipt.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [rcpt]  ' + $line.Trim())
+            }
+            foreach ($line in @(($ctxResult.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [ctx]   ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ($null -ne $tempBrief) {
+            Remove-TempBriefFile -Path $tempBrief
+        }
+        if ($null -ne $tmpCtx) {
+            if ([System.IO.File]::Exists($tmpCtx)) {
+                try {
+                    [System.IO.File]::Delete($tmpCtx)
+                } catch {
+                }
+            }
+        }
+        if ($null -ne $tmpDir) {
+            if ([System.IO.Directory]::Exists($tmpDir)) {
+                try {
+                    [System.IO.Directory]::Delete($tmpDir, $true)
+                } catch {
+                }
+            }
+        }
+        Write-Detail '[INFO] 临时产物已清理'
+    }
+
+    Write-CaseVerdict -Index 14 -Title $title -Ok $ok
+}
+
+# ---------------------------------------------------------------- Case 15
+
+function Test-Case15 {
+    $title = '派发账本与两败自动熔断（exit 126 熔断 / -ResetCircuit 放行）'
+    Write-CaseHeader -Index 15 -Title $title
+
+    $dispatchPath = Join-Path $repoRoot 'scripts\dispatch-dsh.ps1'
+    if (-not [System.IO.File]::Exists($dispatchPath)) {
+        Write-Detail ('[FAIL] 派发脚本不存在: ' + $dispatchPath)
+        Write-CaseVerdict -Index 15 -Title $title -Ok $false
+        return
+    }
+
+    $briefContent = @'
+# 任务目标
+
+验证派发账本与两败自动熔断。
+
+# 允许改动文件白名单
+
+无改动（只读侦察）。
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md` 与 `docs/`。
+- 严禁创建、删除或重命名任何文件。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    $stubFailContent = @'
+[CmdletBinding()]
+param(
+    [string]$PromptFile,
+    [string]$Title,
+    [string]$WorkDir,
+    [string]$Mode,
+    [string]$Project,
+    [string]$Provider,
+    [string]$Model,
+    [string]$ReasoningEffort,
+    [string]$TimeoutSec
+)
+
+Write-Output "[STUB] simulated failure"
+exit 1
+'@
+
+    $stubOkContent = @'
+[CmdletBinding()]
+param(
+    [string]$PromptFile,
+    [string]$Title,
+    [string]$WorkDir,
+    [string]$Mode,
+    [string]$Project,
+    [string]$Provider,
+    [string]$Model,
+    [string]$ReasoningEffort,
+    [string]$TimeoutSec
+)
+
+Write-Output "[STUB] simulated success"
+exit 0
+'@
+
+    $tmpOut = Join-Path $env:TEMP ('dsh-circuit-out-' + [guid]::NewGuid().ToString('N'))
+    $tempBrief = $null
+    $stubFail = $null
+    $stubOk = $null
+    $ok = $false
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory($tmpOut)
+        $tempBrief = New-TempBriefFile -Content $briefContent -Prefix 'dsh-brief-circuit'
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $stubFail = Join-Path $env:TEMP ('dsh-circuit-stub-fail-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $stubOk = Join-Path $env:TEMP ('dsh-circuit-stub-ok-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        [System.IO.File]::WriteAllText($stubFail, $stubFailContent, $utf8Bom)
+        [System.IO.File]::WriteAllText($stubOk, $stubOkContent, $utf8Bom)
+
+        $failArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case15-fail',
+            '-WatchScript', $stubFail,
+            '-OutputRoot', $tmpOut,
+            '-TaskKey', 'case15-key'
+        )
+
+        $r1 = Invoke-PowerShellChild -ArgumentList $failArgs
+        $r2 = Invoke-PowerShellChild -ArgumentList $failArgs
+
+        $allOk = $true
+
+        if (($r1.ExitCode -eq 1) -and ($r2.ExitCode -eq 1)) {
+            Write-Detail '[PASS] 两次派发均原样透传 exit 1'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 两次派发退出码异常（r1=' + $r1.ExitCode + ' r2=' + $r2.ExitCode + '）')
+        }
+
+        $ledgerPath = Join-Path $tmpOut 'runs.jsonl'
+        $runCount = 0
+        if ([System.IO.File]::Exists($ledgerPath)) {
+            $ledgerLines = [System.IO.File]::ReadAllLines($ledgerPath, [System.Text.Encoding]::UTF8)
+            foreach ($ledgerLine in $ledgerLines) {
+                $trimmed = $ledgerLine.Trim()
+                if ($trimmed.Length -eq 0) {
+                    continue
+                }
+                $entry = $null
+                try {
+                    $entry = $trimmed | ConvertFrom-Json
+                } catch {
+                    $entry = $null
+                }
+                if ($null -eq $entry) {
+                    continue
+                }
+                $ev = $entry.PSObject.Properties['event']
+                if (($null -ne $ev) -and (([string]$ev.Value) -eq 'run')) {
+                    $runCount = $runCount + 1
+                }
+            }
+        }
+
+        if ($runCount -eq 2) {
+            Write-Detail '[PASS] runs.jsonl 生成 2 条 run 记录'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] runs.jsonl run 记录数 = ' + $runCount + '（预期 2）')
+        }
+
+        $r3 = Invoke-PowerShellChild -ArgumentList $failArgs
+        if ($r3.ExitCode -eq 126) {
+            Write-Detail '[PASS] 第 3 次同 TaskKey 熔断返回 exit 126'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 第 3 次退出码 = ' + $r3.ExitCode + '（预期 126）')
+        }
+
+        if (Test-TextContains -Text $r3.Output -Expected '[CIRCUIT-OPEN]') {
+            Write-Detail '[PASS] 熔断输出包含 [CIRCUIT-OPEN]'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 熔断输出未包含 [CIRCUIT-OPEN]'
+        }
+
+        $resetArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case15-reset',
+            '-WatchScript', $stubOk,
+            '-OutputRoot', $tmpOut,
+            '-TaskKey', 'case15-key',
+            '-ResetCircuit'
+        )
+        $r4 = Invoke-PowerShellChild -ArgumentList $resetArgs
+        if ($r4.ExitCode -eq 0) {
+            Write-Detail '[PASS] -ResetCircuit 后放行返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] -ResetCircuit 后退出码 = ' + $r4.ExitCode + '（预期 0）')
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($r3.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [r3]  ' + $line.Trim())
+            }
+            foreach ($line in @(($r4.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [r4]  ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ($null -ne $tempBrief) {
+            Remove-TempBriefFile -Path $tempBrief
+        }
+        if ($null -ne $stubFail) {
+            Remove-TempBriefFile -Path $stubFail
+        }
+        if ($null -ne $stubOk) {
+            Remove-TempBriefFile -Path $stubOk
+        }
+        if ([System.IO.Directory]::Exists($tmpOut)) {
+            try {
+                [System.IO.Directory]::Delete($tmpOut, $true)
+            } catch {
+            }
+        }
+        Write-Detail '[INFO] 临时产物已清理'
+    }
+
+    Write-CaseVerdict -Index 15 -Title $title -Ok $ok
+}
+
+# ---------------------------------------------------------------- Case 16
+
+function Test-Case16 {
+    $title = '两阶段交付验收与命令降噪封装（越界拦截 / 降噪透传）'
+    Write-CaseHeader -Index 16 -Title $title
+
+    $verifyPath = Join-Path $repoRoot 'scripts\verify-delivery.ps1'
+    $compactPath = Join-Path $repoRoot 'scripts\run-compact-cmd.ps1'
+    if ((-not [System.IO.File]::Exists($verifyPath)) -or (-not [System.IO.File]::Exists($compactPath))) {
+        Write-Detail '[FAIL] verify-delivery.ps1 或 run-compact-cmd.ps1 不存在'
+        Write-CaseVerdict -Index 16 -Title $title -Ok $false
+        return
+    }
+
+    $scoutTemplate = Join-Path $repoRoot 'templates\scout-brief.template.md'
+
+    $writeBrief = @'
+# 任务目标
+
+验证两阶段交付验收越界拦截。
+
+# 允许改动文件白名单
+
+- `scripts/a.ps1`
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md`、`docs/` 与 `templates/`。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    $stubContent = @'
+for ($i = 1; $i -le 30; $i++) {
+    Write-Output ("line " + $i)
+}
+exit 7
+'@
+
+    $tempBrief = $null
+    $stub = $null
+    $tmpLog = $null
+    $ok = $false
+
+    try {
+        $tempBrief = New-TempBriefFile -Content $writeBrief -Prefix 'dsh-brief-verify'
+        $stub = Join-Path $env:TEMP ('dsh-compact-stub-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText($stub, $stubContent, $utf8Bom)
+        $tmpLog = Join-Path $env:TEMP ('dsh-cmdlog-' + [guid]::NewGuid().ToString('N'))
+
+        $allOk = $true
+
+        $oobArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $verifyPath,
+            '-PromptFile', $tempBrief,
+            '-WorkDir', $repoRoot,
+            '-ChangedFiles', 'scripts/b.ps1'
+        )
+        $oob = Invoke-PowerShellChild -ArgumentList $oobArgs
+        if ($oob.ExitCode -ne 0) {
+            Write-Detail ('[PASS] 越界变更返回 exit ' + $oob.ExitCode + '（预期非 0）')
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 越界变更仍返回 exit 0（未拦截）'
+        }
+
+        $emptyArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $verifyPath,
+            '-PromptFile', $scoutTemplate,
+            '-WorkDir', $repoRoot,
+            '-ChangedFiles', '@()'
+        )
+        $empty = Invoke-PowerShellChild -ArgumentList $emptyArgs
+        if ($empty.ExitCode -eq 0) {
+            Write-Detail '[PASS] 空变更 + scout 模板返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 空变更 + scout 模板返回 exit ' + $empty.ExitCode + '（预期 0）')
+        }
+
+        $compactArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $compactPath,
+            '-FilePath', 'powershell.exe',
+            '-ArgumentList', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stub,
+            '-LogDir', $tmpLog,
+            '-MaxFailLines', '12'
+        )
+        $compact = Invoke-PowerShellChild -ArgumentList $compactArgs
+
+        if ($compact.ExitCode -eq 7) {
+            Write-Detail '[PASS] run-compact-cmd 原样透传 exit 7'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] run-compact-cmd 退出码 = ' + $compact.ExitCode + '（预期 7）')
+        }
+
+        if ([System.IO.Directory]::Exists($tmpLog)) {
+            $logFiles = @(Get-ChildItem -Path $tmpLog -Filter '*.log' -File)
+            if ($logFiles.Count -ge 1) {
+                Write-Detail '[PASS] 日志文件已生成'
+            } else {
+                $allOk = $false
+                Write-Detail '[FAIL] 日志目录下未生成 .log 文件'
+            }
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 日志目录未创建'
+        }
+
+        if (Test-TextContains -Text $compact.Output -Expected '已压缩') {
+            Write-Detail '[PASS] 输出已被压缩'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未体现压缩'
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($oob.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [oob]     ' + $line.Trim())
+            }
+            foreach ($line in @(($empty.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [empty]   ' + $line.Trim())
+            }
+            foreach ($line in @(($compact.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [compact] ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ($null -ne $tempBrief) {
+            Remove-TempBriefFile -Path $tempBrief
+        }
+        if ($null -ne $stub) {
+            Remove-TempBriefFile -Path $stub
+        }
+        if ($null -ne $tmpLog) {
+            if ([System.IO.Directory]::Exists($tmpLog)) {
+                try {
+                    [System.IO.Directory]::Delete($tmpLog, $true)
+                } catch {
+                }
+            }
+        }
+        Write-Detail '[INFO] 临时产物已清理'
+    }
+
+    Write-CaseVerdict -Index 16 -Title $title -Ok $ok
+}
+
+# ---------------------------------------------------------------- Case 17
+
+function Test-Case17 {
+    $title = '批量 -UseWorktree -DryRun 预览与账本汇总'
+    Write-CaseHeader -Index 17 -Title $title
+
+    $batchPath = Join-Path $repoRoot 'scripts\dispatch-batch.ps1'
+    $summaryPath = Join-Path $repoRoot 'scripts\summarize-runs.ps1'
+    if ((-not [System.IO.File]::Exists($batchPath)) -or (-not [System.IO.File]::Exists($summaryPath))) {
+        Write-Detail '[FAIL] dispatch-batch.ps1 或 summarize-runs.ps1 不存在'
+        Write-CaseVerdict -Index 17 -Title $title -Ok $false
+        return
+    }
+
+    $disjointA = @'
+# 任务目标
+
+验证批量 worktree 预览。
+
+# 允许改动文件白名单
+
+- `scripts/dispatch-batch.ps1`
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md`、`docs/` 与 `templates/`。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    $disjointB = @'
+# 任务目标
+
+验证批量 worktree 预览。
+
+# 允许改动文件白名单
+
+- `tests/verify-workflow.ps1`
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md`、`docs/` 与 `templates/`。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    $briefA = $null
+    $briefB = $null
+    $tmpLedger = $null
+    $tmpSummary = $null
+    $ok = $false
+
+    try {
+        $briefA = New-TempBriefFile -Content $disjointA -Prefix 'dsh-batch-wt-a'
+        $briefB = New-TempBriefFile -Content $disjointB -Prefix 'dsh-batch-wt-b'
+
+        $allOk = $true
+
+        $batchArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $batchPath,
+            '-PromptFiles', ($briefA + ',' + $briefB),
+            '-Mode', 'workspace-write',
+            '-WorkDir', $repoRoot,
+            '-UseWorktree',
+            '-DryRun'
+        )
+        $batch = Invoke-PowerShellChild -ArgumentList $batchArgs
+
+        if ($batch.ExitCode -eq 0) {
+            Write-Detail '[PASS] 批量 -UseWorktree -DryRun 返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 批量 -UseWorktree -DryRun 返回 exit ' + $batch.ExitCode + '（预期 0）')
+        }
+
+        if ((Test-TextContains -Text $batch.Output -Expected 'Worktree') -and
+            (Test-TextContains -Text $batch.Output -Expected '已启用')) {
+            Write-Detail '[PASS] 预览包含 worktree 路径提示'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 预览未包含 worktree 路径提示'
+        }
+
+        $record1 = [ordered]@{
+            timestamp = '2026-01-01T10:00:00+08:00'
+            event = 'run'
+            taskKey = 'case17-key'
+            title = 'case17-task-a'
+            project = 'p'
+            mode = 'workspace-write'
+            provider = 'magpie'
+            model = 'workbuddy/deepseek-v4.1-flash'
+            reasoningEffort = 'off'
+            timeoutSec = 300
+            exitCode = 1
+            durationSec = 1.5
+            inputTokens = 100
+            outputTokens = 20
+            cacheReadTokens = 0
+            finalReason = ''
+            runDir = ''
+            rawLog = ''
+            escalated = $false
+        }
+        $record2 = [ordered]@{
+            timestamp = '2026-01-01T10:01:00+08:00'
+            event = 'run'
+            taskKey = 'case17-key'
+            title = 'case17-task-b'
+            project = 'p'
+            mode = 'workspace-write'
+            provider = 'magpie'
+            model = 'workbuddy/deepseek-v4-pro'
+            reasoningEffort = 'low'
+            timeoutSec = 600
+            exitCode = 1
+            durationSec = 2.0
+            inputTokens = 200
+            outputTokens = 40
+            cacheReadTokens = 0
+            finalReason = ''
+            runDir = ''
+            rawLog = ''
+            escalated = $true
+        }
+
+        $tmpLedger = Join-Path $env:TEMP ('dsh-ledger-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $tmpSummary = Join-Path $env:TEMP ('dsh-summary-' + [guid]::NewGuid().ToString('N') + '.md')
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $ledgerText = (($record1 | ConvertTo-Json -Compress -Depth 4) + [Environment]::NewLine +
+            ($record2 | ConvertTo-Json -Compress -Depth 4) + [Environment]::NewLine)
+        [System.IO.File]::WriteAllText($tmpLedger, $ledgerText, $utf8NoBom)
+
+        $summaryArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $summaryPath,
+            '-LedgerPath', $tmpLedger,
+            '-OutFile', $tmpSummary
+        )
+        $summary = Invoke-PowerShellChild -ArgumentList $summaryArgs
+
+        if ($summary.ExitCode -eq 0) {
+            Write-Detail '[PASS] summarize-runs.ps1 返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] summarize-runs.ps1 返回 exit ' + $summary.ExitCode + '（预期 0）')
+        }
+
+        if ([System.IO.File]::Exists($tmpSummary)) {
+            $summaryText = [System.IO.File]::ReadAllText($tmpSummary, [System.Text.Encoding]::UTF8)
+            $summaryText = $summaryText.TrimStart([char]0xFEFF)
+            if ((Test-TextContains -Text $summaryText -Expected '二线升级留痕') -and
+                (Test-TextContains -Text $summaryText -Expected '熔断状态预警')) {
+                Write-Detail '[PASS] 报告生成且含二线升级留痕与熔断预警'
+            } else {
+                $allOk = $false
+                Write-Detail '[FAIL] 报告缺少二线升级留痕或熔断预警'
+            }
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 汇总报告未生成'
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($batch.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [batch]   ' + $line.Trim())
+            }
+            foreach ($line in @(($summary.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [summary] ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ($null -ne $briefA) {
+            Remove-TempBriefFile -Path $briefA
+        }
+        if ($null -ne $briefB) {
+            Remove-TempBriefFile -Path $briefB
+        }
+        if ($null -ne $tmpLedger) {
+            if ([System.IO.File]::Exists($tmpLedger)) {
+                try {
+                    [System.IO.File]::Delete($tmpLedger)
+                } catch {
+                }
+            }
+        }
+        if ($null -ne $tmpSummary) {
+            if ([System.IO.File]::Exists($tmpSummary)) {
+                try {
+                    [System.IO.File]::Delete($tmpSummary)
+                } catch {
+                }
+            }
+        }
+        Write-Detail '[INFO] 临时产物已清理'
+    }
+
+    Write-CaseVerdict -Index 17 -Title $title -Ok $ok
 }
 
 # ---------------------------------------------------------------- 主流程
@@ -1129,6 +2163,12 @@ try {
     Test-Case9
     Test-Case10
     Test-Case11
+    Test-Case12
+    Test-Case13
+    Test-Case14
+    Test-Case15
+    Test-Case16
+    Test-Case17
 } catch {
     Write-Output ''
     Write-Output ('[ERROR] 主流程异常: ' + $_.Exception.Message)

@@ -19,3 +19,14 @@ runs/
 node_modules/
 __pycache__/
 .venv/
+
+# 运行期产物：output/ 下的运行日志、账本与临时生成物不入库
+output/*
+!output/.gitkeep
+output/runs/
+output/cmd-logs/
+output/reviews/
+output/worktrees/
+output/patches/
+output/repomap.md
+output/runs-summary.md

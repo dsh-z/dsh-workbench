@@ -4,20 +4,26 @@
 - [x] 基础架构：工作区根目录 + `.dsh-project` 看板锚点（首行 `反重力指挥dsh`）。
 - [x] 规范文档：`docs/command-workflow.md`（角色分工、模型档位与超时、四段式契约、看板联动、并发熔断、验收归档）。
 - [x] 模板：`templates/task-brief.template.md`（写任务）、`templates/scout-brief.template.md`（只读侦察）。
-- [x] 脚本：`scripts/validate-brief.ps1`（任务书校验）、`scripts/dispatch-dsh.ps1`（派发封装，支持 `-DryRun`）。
-- [x] 测试：`tests/verify-workflow.ps1` 十一项断言全绿，末行 `[SUMMARY] 11/11 passed`。
+- [x] 脚本：`scripts/validate-brief.ps1`、`scripts/dispatch-dsh.ps1`（支持 `-DryRun`）。
 - [x] 初始提交：`chore: 初始化反重力指挥 DSH 规范工作台与校验流程`。
+- [x] 提交钩子：`.githooks/pre-commit` 先跑回归，非 0 即中止；`core.hooksPath=.githooks` 已生效。
 
-## 优化项
-- [x] 1 任务书校验增强：`validate-brief.ps1` 新增 `-AllowPlaceholders`；拦截未替换的中文 `<...>` 占位符、白名单 `*` 通配符 / `..` 回溯，以及只读模式下的写操作声明。
-- [x] 2 任务书生成器：`scripts/new-brief.ps1` 按 `-Type task|scout` 生成 `<yyyyMMdd>-<Name>.md` 骨架，`-Goal` 可注入目标，重名默认拒绝、需 `-Force` 覆盖。
-- [x] 3 批量派发封装：`scripts/dispatch-batch.ps1` 支持 `-PromptFiles` 多任务书，派发前做写白名单交集预检，有交集即拒派并提示串行。
-- [x] 4 退出码中文诊断：`dispatch-dsh.ps1` 对 exit 53 / 124 / 125 / 127 输出中文原因，并给出可复制的升级重跑命令预览，退出码原样透传。
-- [x] 5 提交钩子：`.githooks/pre-commit` 先跑 `tests/verify-workflow.ps1`，非 0 即中止提交；已通过 `git config core.hooksPath .githooks` 生效。
-- [ ] 6 看板侧优化（待办）：真实任务看板联动演练——用 `dispatch-dsh.ps1` 实派一次侦察任务，核对看板条目 `queued → running → done` 与退出码回执。
+## 优化项（已闭环）
+- [x] 1 任务书校验增强：白名单精确性、占位符、只读模式写声明拦截。
+- [x] 2 任务书生成器：`new-brief.ps1` 生成 `input/briefs/<yyyyMMdd>-<Name>.md`。
+- [x] 3 批量派发封装：`dispatch-batch.ps1` 白名单交集预检 + 并发池（`-MaxParallel`）。
+- [x] 4 退出码中文诊断：53 / 124 / 125 / 127 给出原因与升级命令预览，退出码透传。
+- [x] 5 提交钩子：回归不过不许提交，禁止 `--no-verify` 绕过。
+- [x] 6 真实侦察演练：已用 `dispatch-dsh.ps1` 实派侦察任务，核对 `queued → running → done` 与退出码回执。
+- [x] 7 失败熔断自动化：`runs.jsonl` 账本 + 连续 2 败 `exit 126`，`-ResetCircuit` 解除。
+- [x] 8 `output/` 归档落地：`output/runs/<yyyyMMdd>/<HHmmss>-<slug>/` 存 `raw.log` / `receipt.md` / `brief.md`，`.gitignore` 排除运行产物。
+- [x] 9 二线升级留痕：账本记录 `escalated`，`summarize-runs.ps1` 单列升级留痕。
+- [x] 10 本轮 P0/P1/P2 收官：回执蒸馏、骨架地图与上下文包、两阶段验收、并发池与汇总全部落地，回归 `17/17 passed`。
 
 ## 待办（后续演进）
-- [ ] 失败熔断自动化：同一任务连续 2 次非 0 自动停止重试，并在看板备注退出码与日志尾部。
-- [ ] `output/` 归档约定落地：按 `output/<日期>-<任务名>/` 存放回执与证据，便于回溯。
-- [ ] 二线升级留痕：`provider/model/ReasoningEffort/TimeoutSec` 变更记录成表格，避免口头升级。
 - [ ] 在 Antigravity 左侧 Projects 中打开本目录，开始独立对话管理。
+
+## 接续锚点
+- 最近提交：`feat: 落地 P0-P2 省额提效与门禁闭环（17/17 回归全绿）`。
+- 重开对话先跑：`tests\verify-workflow.ps1`，末行应为 `[SUMMARY] 17/17 passed`。
+- 下一步候选：把看板实派结果补进 `output/runs/` 归档并在 README 增加真实演练记录；任何回归失败先修脚本再看板。

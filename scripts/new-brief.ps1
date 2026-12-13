@@ -28,7 +28,10 @@ param(
     [string]$OutDir = "input\briefs",
 
     # 目标文件已存在时覆盖。
-    [switch]$Force
+    [switch]$Force,
+
+    # 可选：读取该文件前 60 行注入「# 上下文包」；相对路径按工作区根目录解析。
+    [string]$ContextFrom = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -151,6 +154,96 @@ function Set-GoalSection {
     return $result.ToArray()
 }
 
+# 将上下文正文写入「# 上下文包」章节；章节不存在时在「# 禁止触碰边界」前插入。
+function Set-ContextSection {
+    param(
+        [string[]]$Lines,
+        [string[]]$ContextLines
+    )
+
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    $headingPattern = '^#\s+上下文包\s*$'
+    $headingIndex = -1
+
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match $headingPattern) {
+            $headingIndex = $i
+            break
+        }
+    }
+
+    if ($headingIndex -ge 0) {
+        # 章节已存在：整体替换其正文（下一个 "# " 标题之前）。
+        $endIndex = $Lines.Count
+        for ($j = $headingIndex + 1; $j -lt $Lines.Count; $j++) {
+            if ($Lines[$j] -match '^#\s+') {
+                $endIndex = $j
+                break
+            }
+        }
+
+        for ($k = 0; $k -le $headingIndex; $k++) {
+            $result.Add($Lines[$k])
+        }
+        $result.Add('')
+        foreach ($contextLine in $ContextLines) {
+            $result.Add($contextLine)
+        }
+
+        if ($endIndex -lt $Lines.Count) {
+            $result.Add('')
+            for ($k = $endIndex; $k -lt $Lines.Count; $k++) {
+                $result.Add($Lines[$k])
+            }
+        }
+
+        return $result.ToArray()
+    }
+
+    # 章节不存在：在「# 禁止触碰边界」前插入；无该章节则追加到末尾。
+    $boundaryIndex = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^#\s+禁止触碰边界\s*$') {
+            $boundaryIndex = $i
+            break
+        }
+    }
+
+    if ($boundaryIndex -lt 0) {
+        foreach ($line in $Lines) {
+            $result.Add($line)
+        }
+        if (($result.Count -gt 0) -and (-not [string]::IsNullOrWhiteSpace($result[$result.Count - 1]))) {
+            $result.Add('')
+        }
+        $result.Add('# 上下文包')
+        $result.Add('')
+        foreach ($contextLine in $ContextLines) {
+            $result.Add($contextLine)
+        }
+
+        return $result.ToArray()
+    }
+
+    for ($k = 0; $k -lt $boundaryIndex; $k++) {
+        $result.Add($Lines[$k])
+    }
+    if (($result.Count -gt 0) -and (-not [string]::IsNullOrWhiteSpace($result[$result.Count - 1]))) {
+        $result.Add('')
+    }
+    $result.Add('# 上下文包')
+    $result.Add('')
+    foreach ($contextLine in $ContextLines) {
+        $result.Add($contextLine)
+    }
+    $result.Add('')
+    for ($k = $boundaryIndex; $k -lt $Lines.Count; $k++) {
+        $result.Add($Lines[$k])
+    }
+
+    return $result.ToArray()
+}
+
 function Write-FailAndExit {
     param([string]$Message)
     Write-Output ('[FAIL] ' + $Message)
@@ -216,6 +309,53 @@ if (-not [string]::IsNullOrWhiteSpace($Goal)) {
     }
 
     $lines = @($replaced)
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ContextFrom)) {
+    # -ContextFrom：路径存在性先校验，最多注入前 60 行，其余以省略提示收尾。
+    try {
+        if ([System.IO.Path]::IsPathRooted($ContextFrom)) {
+            $contextPath = [System.IO.Path]::GetFullPath($ContextFrom)
+        } else {
+            $contextPath = [System.IO.Path]::GetFullPath((Join-Path $workspaceRoot $ContextFrom))
+        }
+    } catch {
+        Write-FailAndExit ('-ContextFrom 路径解析失败: ' + $_.Exception.Message)
+    }
+
+    if (-not [System.IO.File]::Exists($contextPath)) {
+        Write-FailAndExit ('-ContextFrom 文件不存在: ' + $contextPath)
+    }
+
+    $contextRaw = ''
+    try {
+        $contextRaw = [System.IO.File]::ReadAllText($contextPath, [System.Text.Encoding]::UTF8)
+        $contextRaw = $contextRaw.TrimStart([char]0xFEFF)
+    } catch {
+        Write-FailAndExit ('-ContextFrom 文件读取失败: ' + $_.Exception.Message)
+    }
+
+    $contextLimit = 60
+    $contextLines = New-Object 'System.Collections.Generic.List[string]'
+
+    if ([string]::IsNullOrWhiteSpace($contextRaw)) {
+        $contextLines.Add('（-ContextFrom 文件为空，无可用上下文）')
+    } else {
+        $contextAllLines = @($contextRaw -split '\r\n|\n|\r')
+        $takeCount = [System.Math]::Min($contextAllLines.Count, $contextLimit)
+
+        for ($i = 0; $i -lt $takeCount; $i++) {
+            $contextLines.Add($contextAllLines[$i])
+        }
+
+        if ($contextAllLines.Count -gt $contextLimit) {
+            $contextLines.Add('')
+            $contextLines.Add('> 已省略后续内容（仅注入前 ' + $contextLimit + ' 行），完整文件: ' + $contextPath)
+        }
+    }
+
+    $withContext = Set-ContextSection -Lines $lines -ContextLines $contextLines.ToArray()
+    $lines = @($withContext)
 }
 
 $newContent = ($lines -join "`r`n")

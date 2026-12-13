@@ -5,11 +5,18 @@
 #   1. 逐份调用同目录 validate-brief.ps1 校验任务书，任一失败即中止；
 #   2. workspace-write 且多份任务书时，解析各自「# 允许改动文件白名单」并检测路径交集；
 #   3. -DryRun 只打印各路标题、写隔离预检结果与派发命令预览，不拉起派发进程；
-#   4. 实际派发时用 System.Diagnostics.Process 分批并发调用 dispatch-dsh.ps1 -SkipValidate。
+#   4. 实际派发时用动态滑动窗口槽位池并发调用 dispatch-dsh.ps1 -SkipValidate：
+#      任一路退出立刻回收槽位并补位启动下一路，不再整批空等；
+#   5. 可选 -UseWorktree：为每路任务分配独立临时 Git Worktree 做物理隔离，
+#      有改动导出补丁并保留 worktree，无改动且成功则自动清理。
 #
 # 用法示例：
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\dispatch-batch.ps1 `
 #       -PromptFiles .\a.md, .\b.md -Mode workspace-write -DryRun
+#
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\dispatch-batch.ps1 `
+#       -PromptFiles .\a.md, .\b.md -Mode workspace-write -MaxParallel 4 `
+#       -UseWorktree -WorktreeRoot .\output\worktrees -KeepWorktree
 
 [CmdletBinding()]
 param(
@@ -35,7 +42,22 @@ param(
     [ValidateRange(1, 8)]
     [int]$MaxParallel = 4,
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    # 透传给 dispatch-dsh.ps1：恢复全量透传调试行为（终端不截断）。
+    [switch]$RawStream,
+
+    # 透传给 dispatch-dsh.ps1：原始日志归档根目录。
+    [string]$OutputRoot = "",
+
+    # 可选：为每路任务分配独立临时 Git Worktree 做物理隔离（仅 Mode=workspace-write 生效）。
+    [switch]$UseWorktree,
+
+    # Worktree 根目录；为空时使用 <WorkDir>\output\worktrees。
+    [string]$WorktreeRoot = "",
+
+    # 默认保留含改动的 worktree 以便核对合入；无改动且成功者未指定本开关时自动清理。
+    [switch]$KeepWorktree
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,6 +87,13 @@ function Format-CommandArg {
     }
 
     return $Value
+}
+
+# 每路耗时统一显示为一位小数（不受区域小数分隔符影响）。
+function Format-SecondsText {
+    param([double]$Seconds)
+
+    return $Seconds.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
 # 进程启动用：按 Windows 命令行规则转义反斜杠与双引号。
@@ -235,7 +264,9 @@ function Get-DispatchArgumentList {
         [string]$ProviderName,
         [string]$ModelName,
         [string]$Effort,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [switch]$RawStream,
+        [string]$OutputRoot
     )
 
     $dispatchArgs = @(
@@ -257,7 +288,90 @@ function Get-DispatchArgumentList {
         $dispatchArgs = $dispatchArgs + @("-Project", $ProjectName)
     }
 
+    if ($RawStream) {
+        $dispatchArgs = $dispatchArgs + @("-RawStream")
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
+        $dispatchArgs = $dispatchArgs + @("-OutputRoot", $OutputRoot)
+    }
+
     return $dispatchArgs
+}
+
+# 批次时间戳：worktree 目录与补丁文件命名共用，避免同秒重名冲突。
+function Get-BatchStamp {
+    return (Get-Date).ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# 归档根目录解析：空值取 <WorkDir>\output\runs，与 dispatch-dsh.ps1 保持一致。
+function Resolve-ArchiveBase {
+    param(
+        [string]$OutputRoot,
+        [string]$WorkingDir
+    )
+
+    if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
+        return [System.IO.Path]::GetFullPath((Join-Path $WorkingDir 'output\runs'))
+    }
+    if ([System.IO.Path]::IsPathRooted($OutputRoot)) {
+        return [System.IO.Path]::GetFullPath($OutputRoot)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $OutputRoot))
+}
+
+# 调用 git 并同步收集退出码与 stdout/stderr；避免原生命令 stderr 在 EAP=Stop 下抛错。
+function Invoke-GitCommand {
+    param(
+        [string]$WorkingPath,
+        [string[]]$GitArguments
+    )
+
+    $argList = @()
+    if (-not [string]::IsNullOrWhiteSpace($WorkingPath)) {
+        $argList = $argList + @("-C", $WorkingPath)
+    }
+    $argList = $argList + @($GitArguments)
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = "git"
+    $startInfo.Arguments = (($argList | ForEach-Object { Format-ProcessArg -Value ([string]$_) }) -join " ")
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    if ([System.IO.Directory]::Exists($WorkingPath)) {
+        $startInfo.WorkingDirectory = $WorkingPath
+    }
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+
+    try {
+        [void]$process.Start()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        [void]$process.WaitForExit()
+        $exitCode = $process.ExitCode
+    } catch {
+        $process.Dispose()
+        return [pscustomobject]@{
+            ExitCode = -1
+            StdOut   = ""
+            StdErr   = $_.Exception.Message
+        }
+    }
+
+    $process.Dispose()
+
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        StdOut   = $stdout
+        StdErr   = $stderr
+    }
 }
 
 # ---------------------------------------------------------------- 参数解析
@@ -399,11 +513,38 @@ if ($Mode -eq "read-only") {
     $isolationLabel = "通过（" + $fileCount + " 份任务书白名单无路径交集）"
 }
 
-# ---------------------------------------------------------------- 3. DryRun 预览
+# ---------------------------------------------------------------- 3. Worktree 规划
+
+# 仅在 workspace-write 下生效；其余模式即使传了 -UseWorktree 也保持既有行为。
+$useWorktreeActive = $false
+if ($UseWorktree) {
+    if ($Mode -eq "workspace-write") {
+        $useWorktreeActive = $true
+    } else {
+        Write-Output "[INFO] -UseWorktree 已忽略（仅 Mode=workspace-write 生效）。"
+    }
+}
+
+$batchStamp = Get-BatchStamp
+$worktreeRoot = ""
+if ($useWorktreeActive) {
+    if ([string]::IsNullOrWhiteSpace($WorktreeRoot)) {
+        $worktreeRoot = [System.IO.Path]::GetFullPath((Join-Path $workPath 'output\worktrees'))
+    } elseif ([System.IO.Path]::IsPathRooted($WorktreeRoot)) {
+        $worktreeRoot = [System.IO.Path]::GetFullPath($WorktreeRoot)
+    } else {
+        $worktreeRoot = [System.IO.Path]::GetFullPath((Join-Path $workPath $WorktreeRoot))
+    }
+}
+
+$archiveBase = Resolve-ArchiveBase -OutputRoot $OutputRoot -WorkingDir $workPath
+$patchesRoot = Join-Path $archiveBase 'patches'
+
+# ---------------------------------------------------------------- 4. DryRun 预览
 
 if ($DryRun) {
     Write-Output "[DRYRUN] 批量派发预检完成，未拉起 dispatch-dsh.ps1 或 run-dsh-watch.ps1。"
-    Write-Output ("  任务书数量: " + $fileCount + "；Mode=" + $Mode + "；MaxParallel=" + $MaxParallel)
+    Write-Output ("  任务书数量: " + $fileCount + "；Mode=" + $Mode + "；MaxParallel=" + $MaxParallel + "；调度模式=滑动窗口")
     Write-Output "  各路标题:"
 
     for ($i = 0; $i -lt $fileCount; $i++) {
@@ -412,23 +553,38 @@ if ($DryRun) {
         Write-Output ("        PromptFile: " + $resolvedFiles[$i])
     }
 
+    if ($useWorktreeActive) {
+        Write-Output ("[DRYRUN] Worktree 隔离: 已启用（根目录 " + $worktreeRoot + "，批次 " + $batchStamp + "）")
+        for ($i = 0; $i -lt $fileCount; $i++) {
+            $plannedWorktree = Join-Path $worktreeRoot ($batchStamp + "-idx" + ($i + 1))
+            Write-Output ("    [" + ($i + 1) + "] Worktree: " + $plannedWorktree + "（规划，未实际执行 git worktree add）")
+        }
+    }
+
     Write-Output ("[DRYRUN] 写隔离预检: " + $isolationLabel)
     Write-Output ""
-    Write-Output "完整派发命令预览（按 MaxParallel 分批并发）:"
+    Write-Output ("完整派发命令预览（滑动窗口补位，MaxParallel=" + $MaxParallel + "）:")
 
     for ($i = 0; $i -lt $fileCount; $i++) {
         $title = [System.IO.Path]::GetFileNameWithoutExtension($resolvedFiles[$i])
+        $previewWorkDir = $workPath
+        if ($useWorktreeActive) {
+            $previewWorkDir = Join-Path $worktreeRoot ($batchStamp + "-idx" + ($i + 1))
+        }
+
         $dispatchArgs = Get-DispatchArgumentList `
             -DispatchScript (Join-Path $PSScriptRoot "dispatch-dsh.ps1") `
             -PromptPath $resolvedFiles[$i] `
             -Title $title `
-            -WorkingDir $workPath `
+            -WorkingDir $previewWorkDir `
             -RunMode $Mode `
             -ProjectName $Project `
             -ProviderName $Provider `
             -ModelName $Model `
             -Effort $ReasoningEffort `
-            -TimeoutSeconds $TimeoutSec
+            -TimeoutSeconds $TimeoutSec `
+            -RawStream $RawStream `
+            -OutputRoot $OutputRoot
 
         $previewArgs = @("powershell.exe") + $dispatchArgs
         $previewText = ($previewArgs | ForEach-Object { Format-CommandArg -Value ([string]$_) }) -join " "
@@ -450,33 +606,102 @@ if (-not [System.IO.File]::Exists($dispatchPath)) {
 
 Write-Output ("[INFO] 写隔离预检: " + $isolationLabel)
 
-$results = New-Object 'System.Collections.Generic.List[object]'
-$batchSize = $MaxParallel
-
-for ($offset = 0; $offset -lt $fileCount; $offset = $offset + $batchSize) {
-    $batchEnd = $offset + $batchSize - 1
-    if ($batchEnd -ge $fileCount) {
-        $batchEnd = $fileCount - 1
+# Worktree 隔离前置：真实执行前必须确认 WorkDir 是有效 Git 工作树。
+if ($useWorktreeActive) {
+    $repoCheck = Invoke-GitCommand -WorkingPath $workPath -GitArguments @("rev-parse", "--is-inside-work-tree")
+    $repoFlag = ""
+    if ($repoCheck.ExitCode -eq 0) {
+        $repoFlag = $repoCheck.StdOut.Trim()
+    }
+    if ($repoFlag -ne "true") {
+        Write-Output ("[FAIL] -UseWorktree 需要有效 Git 仓库，当前 WorkDir 不是工作树: " + $workPath)
+        if ($repoCheck.StdErr.Trim().Length -gt 0) {
+            Write-Output ("  [FAIL] " + $repoCheck.StdErr.Trim())
+        }
+        Write-Output "[FAIL] 批量派发已中止。"
+        exit 1
     }
 
-    $running = New-Object 'System.Collections.Generic.List[object]'
+    if (-not [System.IO.Directory]::Exists($worktreeRoot)) {
+        try {
+            [void][System.IO.Directory]::CreateDirectory($worktreeRoot)
+        } catch {
+            Write-Output ("[FAIL] Worktree 根目录创建失败: " + $worktreeRoot)
+            Write-Output ("  [FAIL] " + $_.Exception.Message)
+            exit 1
+        }
+    }
 
-    # 先启动本批全部进程，再统一等待，确保真正并发。
-    for ($i = $offset; $i -le $batchEnd; $i++) {
+    Write-Output ("[INFO] Worktree 隔离: 已启用（根目录 " + $worktreeRoot + "，批次 " + $batchStamp + "，KeepWorktree=" + [bool]$KeepWorktree + "）")
+}
+
+$results = New-Object 'System.Collections.Generic.List[object]'
+
+# 动态滑动窗口槽位池：$nextIndex 为下一个待启动下标，$running 为活跃槽位。
+$running = New-Object 'System.Collections.Generic.List[object]'
+$nextIndex = 0
+
+while (($nextIndex -lt $fileCount) -or ($running.Count -gt 0)) {
+    # 有空槽位就立刻补位启动，不等整批结束。
+    while (($running.Count -lt $MaxParallel) -and ($nextIndex -lt $fileCount)) {
+        $i = $nextIndex
+        $nextIndex = $nextIndex + 1
+
         $currentFile = $resolvedFiles[$i]
         $title = [System.IO.Path]::GetFileNameWithoutExtension($currentFile)
+        $slotWorkDir = $workPath
+        $slotWorktree = ""
+
+        if ($useWorktreeActive) {
+            $slotWorktree = Join-Path $worktreeRoot ($batchStamp + "-idx" + ($i + 1))
+
+            if ([System.IO.Directory]::Exists($slotWorktree)) {
+                [void](Invoke-GitCommand -WorkingPath $workPath -GitArguments @("worktree", "remove", "--force", $slotWorktree))
+                if ([System.IO.Directory]::Exists($slotWorktree)) {
+                    try {
+                        [System.IO.Directory]::Delete($slotWorktree, $true)
+                    } catch {
+                    }
+                }
+            }
+
+            $addResult = Invoke-GitCommand -WorkingPath $workPath -GitArguments @("worktree", "add", "--detach", $slotWorktree, "HEAD")
+            if ($addResult.ExitCode -ne 0) {
+                $addError = $addResult.StdErr.Trim()
+                if ($addError.Length -eq 0) {
+                    $addError = $addResult.StdOut.Trim()
+                }
+                $results.Add([pscustomobject]@{
+                    Index        = $i
+                    PromptFile   = $currentFile
+                    Title        = $title
+                    ExitCode     = -1
+                    Output       = ""
+                    Error        = ("worktree add 失败: " + $addError)
+                    DurationSec  = 0.0
+                    Worktree     = $slotWorktree
+                    PatchPath    = ""
+                    WorktreeNote = "worktree 创建失败，本路未执行"
+                })
+                continue
+            }
+
+            $slotWorkDir = $slotWorktree
+        }
 
         $dispatchArgs = Get-DispatchArgumentList `
             -DispatchScript $dispatchPath `
             -PromptPath $currentFile `
             -Title $title `
-            -WorkingDir $workPath `
+            -WorkingDir $slotWorkDir `
             -RunMode $Mode `
             -ProjectName $Project `
             -ProviderName $Provider `
             -ModelName $Model `
             -Effort $ReasoningEffort `
-            -TimeoutSeconds $TimeoutSec
+            -TimeoutSeconds $TimeoutSec `
+            -RawStream $RawStream `
+            -OutputRoot $OutputRoot
 
         $argumentString = ($dispatchArgs | ForEach-Object { Format-ProcessArg -Value ([string]$_) }) -join " "
 
@@ -490,73 +715,192 @@ for ($offset = 0; $offset -lt $fileCount; $offset = $offset + $batchSize) {
         $startInfo.StandardOutputEncoding = [System.Text.Encoding]::Default
         $startInfo.StandardErrorEncoding = [System.Text.Encoding]::Default
 
-        if ([System.IO.Directory]::Exists($workPath)) {
-            $startInfo.WorkingDirectory = $workPath
+        if ([System.IO.Directory]::Exists($slotWorkDir)) {
+            $startInfo.WorkingDirectory = $slotWorkDir
         }
 
         $process = New-Object System.Diagnostics.Process
         $process.StartInfo = $startInfo
+        $routeTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
         try {
             [void]$process.Start()
+            # 启动即挂异步读取，避免管道缓冲区写满造成子进程阻塞。
+            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+            $stderrTask = $process.StandardError.ReadToEndAsync()
             $running.Add([pscustomobject]@{
                 Index      = $i
                 PromptFile = $currentFile
                 Title      = $title
                 Process    = $process
+                Timer      = $routeTimer
+                StdoutTask = $stdoutTask
+                StderrTask = $stderrTask
+                Worktree   = $slotWorktree
             })
         } catch {
+            $routeTimer.Stop()
             $process.Dispose()
             $results.Add([pscustomobject]@{
-                Index      = $i
-                PromptFile = $currentFile
-                Title      = $title
-                ExitCode   = -1
-                Output     = ""
-                Error      = ("进程启动失败: " + $_.Exception.Message)
+                Index        = $i
+                PromptFile   = $currentFile
+                Title        = $title
+                ExitCode     = -1
+                Output       = ""
+                Error        = ("进程启动失败: " + $_.Exception.Message)
+                DurationSec  = 0.0
+                Worktree     = $slotWorktree
+                PatchPath    = ""
+                WorktreeNote = "进程启动失败"
             })
         }
     }
 
-    foreach ($entry in $running) {
-        $stdoutTask = $entry.Process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $entry.Process.StandardError.ReadToEndAsync()
+    # 回收已结束的槽位，立刻腾出并发名额给下一路。
+    $reclaimed = 0
+    for ($p = $running.Count - 1; $p -ge 0; $p--) {
+        $slot = $running[$p]
 
-        $entry.Process.WaitForExit()
+        $hasExited = $false
+        try {
+            $hasExited = $slot.Process.HasExited
+        } catch {
+            $hasExited = $true
+        }
+        if (-not $hasExited) {
+            continue
+        }
 
         $stdout = ""
         $stderr = ""
         try {
-            $stdout = $stdoutTask.Result
+            $stdout = $slot.StdoutTask.Result
         } catch {
             $stdout = ""
         }
         try {
-            $stderr = $stderrTask.Result
+            $stderr = $slot.StderrTask.Result
         } catch {
             $stderr = ""
         }
 
+        $slot.Timer.Stop()
+        $durationSec = $slot.Timer.Elapsed.TotalSeconds
+
+        $exitCode = -1
+        try {
+            $exitCode = $slot.Process.ExitCode
+        } catch {
+            $exitCode = -1
+        }
+        try {
+            $slot.Process.Dispose()
+        } catch {
+        }
+
+        # 该路 worktree 收尾：有改动导出补丁并保留，无改动且成功则自动清理。
+        $patchPath = ""
+        $worktreeNote = ""
+        if ($slot.Worktree.Length -gt 0) {
+            $statusResult = Invoke-GitCommand -WorkingPath $slot.Worktree -GitArguments @("status", "--porcelain")
+            $statusText = $statusResult.StdOut.Trim()
+
+            if (($statusResult.ExitCode -eq 0) -and ($statusText.Length -gt 0)) {
+                # 先暂存（含新增文件）再导出与 HEAD 的完整差异，便于后续核对合入。
+                [void](Invoke-GitCommand -WorkingPath $slot.Worktree -GitArguments @("add", "-A"))
+                if (-not [System.IO.Directory]::Exists($patchesRoot)) {
+                    [void][System.IO.Directory]::CreateDirectory($patchesRoot)
+                }
+
+                $patchPath = Join-Path $patchesRoot ($batchStamp + "-idx" + ($slot.Index + 1) + ".patch")
+                $diffResult = Invoke-GitCommand -WorkingPath $slot.Worktree -GitArguments @("diff", "--cached", "HEAD")
+
+                try {
+                    [System.IO.File]::WriteAllText($patchPath, $diffResult.StdOut, (New-Object System.Text.UTF8Encoding($false)))
+                    $worktreeNote = "检测到改动，已保留 worktree 并导出补丁"
+                } catch {
+                    $patchPath = ""
+                    $worktreeNote = ("补丁写入失败: " + $_.Exception.Message)
+                }
+            } elseif (($exitCode -eq 0) -and (-not $KeepWorktree)) {
+                $removeResult = Invoke-GitCommand -WorkingPath $workPath -GitArguments @("worktree", "remove", "--force", $slot.Worktree)
+                if ($removeResult.ExitCode -eq 0) {
+                    $worktreeNote = "无改动，已自动清理 worktree"
+                } else {
+                    $worktreeNote = ("无改动，但自动清理失败: " + $removeResult.StdErr.Trim())
+                }
+            } elseif (-not $KeepWorktree) {
+                $worktreeNote = "无改动但退出码非 0，已保留 worktree 便于排查"
+            } else {
+                $worktreeNote = "无改动，按 -KeepWorktree 保留 worktree"
+            }
+        }
+
         $results.Add([pscustomobject]@{
-            Index      = $entry.Index
-            PromptFile = $entry.PromptFile
-            Title      = $entry.Title
-            ExitCode   = $entry.Process.ExitCode
-            Output     = $stdout
-            Error      = $stderr
+            Index        = $slot.Index
+            PromptFile   = $slot.PromptFile
+            Title        = $slot.Title
+            ExitCode     = $exitCode
+            Output       = $stdout
+            Error        = $stderr
+            DurationSec  = $durationSec
+            Worktree     = $slot.Worktree
+            PatchPath    = $patchPath
+            WorktreeNote = $worktreeNote
         })
 
-        $entry.Process.Dispose()
+        $running.RemoveAt($p)
+        $reclaimed = $reclaimed + 1
+    }
+
+    # 本轮一个槽位都没回收且仍有活跃进程时短暂轮询，避免空转占满 CPU。
+    if (($running.Count -gt 0) -and ($reclaimed -eq 0)) {
+        Start-Sleep -Milliseconds 150
     }
 }
 
 $orderedResults = @($results | Sort-Object Index)
 
 foreach ($result in $orderedResults) {
-    Write-Output ("[INFO] 第 " + ($result.Index + 1) + " 路完成: " + $result.Title + "（exit " + $result.ExitCode + "）")
+    $durationText = Format-SecondsText -Seconds ([double]$result.DurationSec)
+    Write-Output ("[INFO] 第 " + ($result.Index + 1) + " 路完成: " + $result.Title + "（exit " + $result.ExitCode + "，耗时 " + $durationText + "s）")
+
+    $resultWorktree = [string]$result.Worktree
+    if (-not [string]::IsNullOrWhiteSpace($resultWorktree)) {
+        Write-Output ("    Worktree: " + $resultWorktree)
+        $resultPatch = [string]$result.PatchPath
+        if (-not [string]::IsNullOrWhiteSpace($resultPatch)) {
+            Write-Output ("    补丁: " + $resultPatch)
+        }
+        $resultNote = [string]$result.WorktreeNote
+        if (-not [string]::IsNullOrWhiteSpace($resultNote)) {
+            Write-Output ("    Worktree 处理: " + $resultNote)
+        }
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($result.Output)) {
-        foreach ($line in @($result.Output -split '\r\n|\n|\r')) {
+        $stdoutLines = @($result.Output -split '\r\n|\n|\r')
+        $lineCount = $stdoutLines.Count
+        while (($lineCount -gt 0) -and ($stdoutLines[$lineCount - 1].Length -eq 0)) {
+            $lineCount = $lineCount - 1
+        }
+
+        if ($lineCount -gt 0) {
+            $stdoutLines = @($stdoutLines[0..($lineCount - 1)])
+        } else {
+            $stdoutLines = @()
+        }
+
+        # 非 -RawStream 时单路回执超过 80 行做保护性截断：前 15 行 + 省略提示 + 后 40 行。
+        if ((-not $RawStream) -and ($stdoutLines.Count -gt 80)) {
+            $totalLines = $stdoutLines.Count
+            $omittedLines = $totalLines - 55
+            $headLines = @($stdoutLines[0..14])
+            $tailLines = @($stdoutLines[($totalLines - 40)..($totalLines - 1)])
+            $stdoutLines = @($headLines) + @("[... 已省略 " + $omittedLines + " 行 ...]") + @($tailLines)
+        }
+
+        foreach ($line in $stdoutLines) {
             if ($line.Length -gt 0) {
                 Write-Output ("    " + $line.TrimEnd())
             }
@@ -575,13 +919,14 @@ foreach ($result in $orderedResults) {
 $failedResults = @($orderedResults | Where-Object { $_.ExitCode -ne 0 })
 
 if ($failedResults.Count -eq 0) {
-    Write-Output ("[SUMMARY] 批量派发完成: " + $fileCount + "/" + $fileCount + " 路退出码均为 0")
+    Write-Output ("[SUMMARY] 批量派发完成: " + $fileCount + "/" + $fileCount + " 路退出码均为 0；调度模式=滑动窗口(MaxParallel=" + $MaxParallel + ")")
     exit 0
 }
 
-Write-Output ("[SUMMARY] 批量派发完成: " + ($fileCount - $failedResults.Count) + "/" + $fileCount + " 路成功，" + $failedResults.Count + " 路失败")
+Write-Output ("[SUMMARY] 批量派发完成: " + ($fileCount - $failedResults.Count) + "/" + $fileCount + " 路成功，" + $failedResults.Count + " 路失败；调度模式=滑动窗口(MaxParallel=" + $MaxParallel + ")")
 foreach ($failed in $failedResults) {
-    Write-Output ("  [FAIL] 第 " + ($failed.Index + 1) + " 路 " + $failed.Title + "（exit " + $failed.ExitCode + "）")
+    $failedDuration = Format-SecondsText -Seconds ([double]$failed.DurationSec)
+    Write-Output ("  [FAIL] 第 " + ($failed.Index + 1) + " 路 " + $failed.Title + "（exit " + $failed.ExitCode + "，耗时 " + $failedDuration + "s）")
 }
 
 exit 1

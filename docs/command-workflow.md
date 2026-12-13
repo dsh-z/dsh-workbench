@@ -92,6 +92,12 @@ pwsh -NoProfile -File .\run-dsh-watch.ps1 `
 
 看板状态流转：`queued → running → done | failed | blocked`。任一 failed / blocked 都必须附退出码与阻塞点。
 
+### 4.4 回执蒸馏与落盘
+
+- 默认落盘：`dispatch-dsh.ps1` 将完整输出写入 `output/runs/<yyyyMMdd>/<HHmmss>-<slug>/raw.log`，同目录保存 `brief.md`（任务书副本）与 `receipt.md`（蒸馏回执）。
+- 终端只展示精简回执、耗时与 Token（input / output / cache）；需要完整流式输出调试时加 `-RawStream`。
+- `-OutputRoot` 可改归档根目录；测试与演练务必指向临时目录，避免污染真实账本与回执。
+
 ## 5. 并发、隔离与熔断
 
 ### 5.1 只读隔离
@@ -113,13 +119,37 @@ pwsh -NoProfile -File .\run-dsh-watch.ps1 `
 - 因任务书歧义导致的失败不计入模型失败，但必须修订任务书后再派。
 - 熔断事件记入回执与看板备注，避免下一个执行单元重复踩坑。
 
+### 5.4 骨架地图与上下文包
+
+- `scripts/build-repomap.ps1` 生成受行数预算控制的 `output/repomap.md`（默认 `-MaxLines 200`，超出即截断并标注）。
+- `scripts/new-brief.ps1 -ContextFrom <文件>` 自动注入 `# 上下文包`（最多前 60 行），让执行单元先看骨架再动手。
+- `scripts/validate-brief.ps1` 增加体积与回执门禁：`-MaxLines`（默认 150）为软上限，`-StrictSize` 超限即失败；`-StrictReceipt` 要求 `# 回执要求` 非空，否则拦截。
+
+### 5.5 账本与自动熔断
+
+- 每次派发向 `output/runs/<日期>/runs.jsonl` 追加一行：退出码、耗时、Token、模型与 `escalated` 二线升级标记、`taskKey`、日志路径。
+- 同一任务键连续失败 2 次（`-MaxConsecutiveFailures` 默认 2）即自动熔断：不发起派发，直接 `exit 126` 并打印最近失败与日志路径；确认已拆分或升级后加 `-ResetCircuit` 写入重置记录再重派。
+- `scripts/run-compact-cmd.ps1` 压缩长命令输出（默认通过 ≤15 行、失败 ≤40 行），聚焦失败上下文，减少上下文占用。
+
 ## 6. 验收与归档
+
+### 6.1 回执与归档
 
 1. 执行单元回执必须含：改动文件清单、`# 指定验收命令` 原始输出、阻塞点（无则写“无”）。
 2. 主模型核对：白名单 vs 实际 diff、验收命令输出、是否越界 / 新增目录 / 拉起进程。
 3. 主模型只执行任务书中的只读验收命令；构建、测试、提交由执行单元完成并附证据，主模型不代跑。
 4. 验收通过：结果归档到 `output/`（按任务名或日期目录）；不通过：开新任务书返工，不在原任务上叠口头补丁。
 5. 阻塞点必须可执行：写清“缺什么 / 谁提供 / 下一步命令”，不写“再看看”。
+
+### 6.2 两阶段验收
+
+- `scripts/verify-delivery.ps1` 阶段一（硬校验）：白名单越界、变更 `.ps1` 的 UTF-8 BOM 与 PS 5.1 语法、`.dsh-project` 锚点保护；任一失败退出 1。
+- 阶段二（`-DispatchReview`）：阶段一全通过后生成 `output/reviews/review-<yyyyMMdd>-<HHmmss>.md` 只读复核任务书，交二线模型跨模型审查；加 `-ExecuteReview` 立即实派并透传退出码。
+
+### 6.3 并发池与运行汇总
+
+- `scripts/dispatch-batch.ps1` 采用滑动窗口并发槽位（`-MaxParallel` 1–8），默认共享工作区；`-UseWorktree` 为每个任务建独立 worktree 实现物理隔离。
+- `scripts/summarize-runs.ps1` 汇总阶段总览、二线升级留痕与 `/compact` 压缩建议；`-Date` 限定日期、`-Last` 限定条数、`-NoWrite` 只看不落盘。
 
 ## 7. 一页检查清单
 
