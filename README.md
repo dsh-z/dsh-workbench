@@ -20,7 +20,7 @@
 ├── docs/command-workflow.md    # 指挥流程规范
 ├── templates/                  # task / scout 四段式任务书模板
 ├── scripts/                    # 校验、生成、派发、验收、汇总脚本（8 个入口）
-├── tests/verify-workflow.ps1   # 18 项回归校验
+├── tests/verify-workflow.ps1   # 20 项回归校验
 ├── input/briefs/               # 待派发任务书
 └── output/                     # 运行资产（不入库）：runs / cmd-logs / reviews / repomap.md
 ```
@@ -40,6 +40,7 @@
 
 ## dispatch-dsh.ps1 关键参数
 
+- **默认通道与自动回退**：默认使用 `auto/deepseek-v4.1-flash`；遇到 `exit 53 / 124 / 125` 时自动回退至备选通道（`ai-feiyuapi/deepseek-v4.1-flash` / `workbuddy/deepseek-v4.1-flash`），可通过 `-DisableFallback` 关闭自动回退。
 - `-SkipValidate`：跳过同目录 `validate-brief.ps1` 的任务书校验直接派发；仅在任务书已人工确认时使用，预览中会显示 `Validate : 已跳过（-SkipValidate）`。
 - `-DisableCircuitBreaker`：本次派发跳过「同一任务键连续失败」熔断门禁（不写重置记录）；需要清空历史计数用 `-ResetCircuit`。
 - `-WatchScript` / 环境变量 `DSH_WATCH_SCRIPT`：看板监听脚本路径，优先级为 `-WatchScript` > `DSH_WATCH_SCRIPT` > 内置默认路径。
@@ -67,7 +68,7 @@
 ## 验证
 
 ```powershell
-# 全量回归：期望末行 [SUMMARY] 18/18 passed，exit 0
+# 全量回归：期望末行 [SUMMARY] 20/20 passed，exit 0
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
 ```
 

@@ -24,7 +24,13 @@ param(
     [string]$Provider = "magpie",
 
     [ValidateNotNullOrEmpty()]
-    [string]$Model = "workbuddy/deepseek-v4.1-flash",
+    [string]$Model = "auto/deepseek-v4.1-flash",
+
+    # 通道自动回退链：按序挑选与当前模型不同（网关清单非空时还须在清单内）的首个备选。
+    [string[]]$FallbackModels = @('ai-feiyuapi/deepseek-v4.1-flash', 'auto/glm-5.3-flash'),
+
+    # 关闭通道自动回退；失败退出码原样透传。
+    [switch]$DisableFallback,
 
     [ValidateSet("off", "minimal", "low", "medium", "high", "xhigh", "max")]
     [string]$ReasoningEffort = "off",
@@ -169,6 +175,54 @@ function Get-RerunArgs {
     return @($result)
 }
 
+# 从回退链中挑选首个可用备选：须不同于当前模型；网关清单非空时还须在清单内。
+function Select-FallbackModel {
+    param(
+        [string]$CurrentModel,
+        [string[]]$Candidates,
+        [string[]]$PanelModelIds
+    )
+
+    foreach ($candidate in @($Candidates)) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) {
+            continue
+        }
+
+        $name = $candidate.Trim()
+        if ($name -eq $CurrentModel) {
+            continue
+        }
+        if (($PanelModelIds.Count -gt 0) -and ($PanelModelIds -notcontains $name)) {
+            continue
+        }
+
+        return $name
+    }
+
+    return $null
+}
+
+# 按二线升级判定同步 -Escalated 开关：先剔除旧值，再按需追加。
+function Set-EscalatedArg {
+    param(
+        [string[]]$BaseArgs,
+        [bool]$Enabled
+    )
+
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($arg in @($BaseArgs)) {
+        if ([string]$arg -eq '-Escalated') {
+            continue
+        }
+        $result.Add([string]$arg)
+    }
+    if ($Enabled) {
+        $result.Add('-Escalated')
+    }
+
+    return @($result)
+}
+
 # 把参数序列格式化为可直接复制的命令行。
 function Format-CommandLine {
     param([string[]]$CommandArgs)
@@ -227,6 +281,99 @@ function Format-SecondsText {
     param([double]$Seconds)
 
     return $Seconds.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# 执行单次派发并取回退出码与输出文本：-RawStream 实时透传，默认重定向捕获 stderr/stdout。
+function Invoke-DispatchAttempt {
+    param(
+        [string[]]$CommandArgs,
+        [switch]$StreamRaw,
+        [string]$WorkingDirectory
+    )
+
+    if ($StreamRaw) {
+        $rawTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $capturedLines = New-Object 'System.Collections.Generic.List[string]'
+        & powershell.exe @CommandArgs | ForEach-Object {
+            $lineText = [string]$_
+            $capturedLines.Add($lineText)
+            Write-Host $lineText
+        }
+
+        $rawExit = $LASTEXITCODE
+        if ($null -eq $rawExit) {
+            $rawExit = 0
+        }
+        $rawTimer.Stop()
+
+        return [pscustomobject]@{
+            ExitCode     = [int]$rawExit
+            StdoutText   = (@($capturedLines) -join [Environment]::NewLine)
+            StderrText   = ''
+            DurationSec  = [math]::Round($rawTimer.Elapsed.TotalSeconds, 1)
+            StartFailure = $null
+        }
+    }
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = 'powershell.exe'
+    $startInfo.Arguments = (($CommandArgs | ForEach-Object { Format-ProcessArg -Value ([string]$_) }) -join ' ')
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    if ([System.IO.Directory]::Exists($WorkingDirectory)) {
+        $startInfo.WorkingDirectory = $WorkingDirectory
+    }
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+
+    $stdoutText = ''
+    $stderrText = ''
+    $exitCode = 1
+    $startFailure = $null
+    $processTimer = [System.Diagnostics.Stopwatch]::StartNew()
+
+    try {
+        if (-not $process.Start()) {
+            throw '无法启动 powershell.exe。'
+        }
+
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+
+        $process.WaitForExit()
+
+        try {
+            $stdoutText = $stdoutTask.Result
+        } catch {
+            $stdoutText = ''
+        }
+        try {
+            $stderrText = $stderrTask.Result
+        } catch {
+            $stderrText = ''
+        }
+
+        $exitCode = $process.ExitCode
+    } catch {
+        $startFailure = $_.Exception.Message
+    } finally {
+        $processTimer.Stop()
+        $process.Dispose()
+    }
+
+    return [pscustomobject]@{
+        ExitCode     = [int]$exitCode
+        StdoutText   = $stdoutText
+        StderrText   = $stderrText
+        DurationSec  = [math]::Round($processTimer.Elapsed.TotalSeconds, 1)
+        StartFailure = $startFailure
+    }
 }
 
 # 归档目录名片段：非法字符归一为连字符、空白压缩、截断至 40 字符。
@@ -697,6 +844,7 @@ if (-not [System.IO.File]::Exists($watchPath)) {
 }
 
 # ---- 6.1 派发前网关面板锁定模型校验：面板可达且清单非空时，-Model 必须在清单内 ----
+$panelModelIds = @()
 if (-not $SkipModelCheck) {
     $panelModelIds = @()
 
@@ -752,20 +900,16 @@ $tokenOutput = [long]0
 $tokenCache = [long]0
 $hasTokenUsage = $false
 
-if ($RawStream) {
-    # -RawStream：维持全量透传调试行为，仅额外记录耗时与原始退出码。
-    $rawTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    & powershell.exe @watchArgs
-    $exitCode = $LASTEXITCODE
-    if ($null -eq $exitCode) {
-        $exitCode = 0
-    }
-    $rawTimer.Stop()
-    $runDurationSec = [math]::Round($rawTimer.Elapsed.TotalSeconds, 1)
+# 实际生效模型与回退留痕：回退后账本按最终模型与回退标记记账。
+$effectiveModel = $Model
+$fallbackFromModel = ''
+$fallbackApplied = $false
 
-    Write-Output ("[INFO] 耗时: " + (Format-SecondsText -Seconds $rawTimer.Elapsed.TotalSeconds) + "s")
-    Write-Output ("[INFO] run-dsh-watch.ps1 退出码: " + $exitCode)
-} else {
+$runDir = ''
+$rawLogPath = ''
+$receiptPath = ''
+
+if (-not $RawStream) {
     # 默认：先建归档目录并留存任务书副本，再重定向执行、原始日志落盘、NDJSON 蒸馏回执。
     try {
         $runDir = New-DispatchRunDirectory -BaseRoot $archiveBase -Title $Title -Now (Get-Date)
@@ -782,63 +926,53 @@ if ($RawStream) {
     } catch {
         Write-Output ("[WARN] brief.md 归档失败: " + $_.Exception.Message)
     }
+}
 
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = 'powershell.exe'
-    $startInfo.Arguments = (($watchArgs | ForEach-Object { Format-ProcessArg -Value ([string]$_) }) -join ' ')
-    $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $startInfo.CreateNoWindow = $true
-    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+# 单次派发 + 通道自动回退：未禁用且退出码属于通道类故障（53/124/125）时按序回退并重跑一次。
+$attemptResult = $null
+$maxAttempts = 2
+for ($attemptIndex = 1; $attemptIndex -le $maxAttempts; $attemptIndex++) {
+    $attemptResult = Invoke-DispatchAttempt -CommandArgs $watchArgs -StreamRaw:$RawStream -WorkingDirectory $workPath
 
-    if ([System.IO.Directory]::Exists($workPath)) {
-        $startInfo.WorkingDirectory = $workPath
-    }
-
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $startInfo
-
-    $stdoutText = ''
-    $stderrText = ''
-    $exitCode = 1
-    $startFailure = $null
-    $processTimer = [System.Diagnostics.Stopwatch]::StartNew()
-
-    try {
-        if (-not $process.Start()) {
-            throw '无法启动 powershell.exe。'
-        }
-
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-
-        $process.WaitForExit()
-
-        try {
-            $stdoutText = $stdoutTask.Result
-        } catch {
-            $stdoutText = ''
-        }
-        try {
-            $stderrText = $stderrTask.Result
-        } catch {
-            $stderrText = ''
-        }
-
-        $exitCode = $process.ExitCode
-    } catch {
-        $startFailure = $_.Exception.Message
-    } finally {
-        $processTimer.Stop()
-        $process.Dispose()
-    }
-
-    if ($null -ne $startFailure) {
-        Write-Output ("[FAIL] 看板监听进程执行失败: " + $startFailure)
+    if ($null -ne $attemptResult.StartFailure) {
+        Write-Output ("[FAIL] 看板监听进程执行失败: " + $attemptResult.StartFailure)
         exit 2
     }
+
+    $exitCode = [int]$attemptResult.ExitCode
+
+    if ($RawStream) {
+        Write-Output ("[INFO] 耗时: " + (Format-SecondsText -Seconds $attemptResult.DurationSec) + "s")
+        Write-Output ("[INFO] run-dsh-watch.ps1 退出码: " + $exitCode)
+    }
+
+    if ($DisableFallback -or ($attemptIndex -ge $maxAttempts) -or ($exitCode -notin @(53, 124, 125))) {
+        break
+    }
+
+    $nextModel = Select-FallbackModel -CurrentModel $effectiveModel -Candidates $FallbackModels -PanelModelIds $panelModelIds
+    if ([string]::IsNullOrWhiteSpace($nextModel)) {
+        break
+    }
+
+    Write-Output ("[WARN] 通道 " + $effectiveModel + " 返回 exit " + $exitCode + "，自动回退至备选通道: " + $nextModel)
+    $fallbackFromModel = $effectiveModel
+    $effectiveModel = $nextModel
+    $fallbackApplied = $true
+
+    # 重跑参数同步替换 -Model，并按新模型刷新二线升级标记与 -Escalated 开关。
+    $watchArgs = @(Get-RerunArgs -BaseArgs $watchArgs -Model $effectiveModel -ReasoningEffort $ReasoningEffort -TimeoutSec ([string]$TimeoutSec))
+    $escalatedFlag = (($ReasoningEffort -ne 'off') -or ($effectiveModel -notlike '*flash*'))
+    $watchArgs = @(Set-EscalatedArg -BaseArgs $watchArgs -Enabled $escalatedFlag)
+}
+
+$runDurationSec = [double]$attemptResult.DurationSec
+
+if ($RawStream) {
+    # -RawStream：输出已在单次执行内实时透传，此处仅保留账本留痕。
+} else {
+    $stdoutText = [string]$attemptResult.StdoutText
+    $stderrText = [string]$attemptResult.StderrText
 
     # 原始日志：stdout 全量 + 非空 stderr（加标记区分）。
     if ([string]::IsNullOrWhiteSpace($stderrText)) {
@@ -951,7 +1085,6 @@ if ($RawStream) {
 
     $recordRunDir = $runDir
     $recordRawLog = $rawLogPath
-    $runDurationSec = [math]::Round($processTimer.Elapsed.TotalSeconds, 1)
 
     $rawLogBytes = 0
     if ([System.IO.File]::Exists($rawLogPath)) {
@@ -961,7 +1094,7 @@ if ($RawStream) {
     Write-Output ("[INFO] 归档目录: " + $runDir)
     Write-Output ("[INFO] 完整日志: " + $rawLogPath + " (" + $rawLogBytes + " B)")
 
-    $elapsedText = Format-SecondsText -Seconds $processTimer.Elapsed.TotalSeconds
+    $elapsedText = Format-SecondsText -Seconds ([double]$attemptResult.DurationSec)
     if ($hasTokenUsage) {
         Write-Output ("[INFO] 耗时: " + $elapsedText + "s | Token: in=" + $tokenInput + " out=" + $tokenOutput + " cache=" + $tokenCache)
     } else {
@@ -987,7 +1120,7 @@ $ledgerRecord = [ordered]@{
     project         = $projectName
     mode            = $Mode
     provider        = $Provider
-    model           = $Model
+    model           = $effectiveModel
     reasoningEffort = $ReasoningEffort
     timeoutSec      = $TimeoutSec
     exitCode        = [int]$exitCode
@@ -999,6 +1132,8 @@ $ledgerRecord = [ordered]@{
     runDir          = $recordRunDir
     rawLog          = $recordRawLog
     escalated       = $escalatedFlag
+    fallback        = $fallbackApplied
+    fallbackFrom    = $fallbackFromModel
 }
 
 try {

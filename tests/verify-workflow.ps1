@@ -2,7 +2,7 @@
 # 反重力指挥 DSH 规范工作台 · 自动化校验（Windows PowerShell 5.1 兼容）
 # 本文件必须保存为 UTF-8 with BOM，否则 PS 5.1 会把中文注释解析成乱码并报语法错误。
 #
-# 覆盖 19 项断言：
+# 覆盖 20 项断言：
 #   Case 1  scripts/*.ps1 与 tests/*.ps1 均为 UTF-8 BOM 且可被 PS 5.1 解析器解析；
 #           templates/*.md、docs/*.md、README.md、.dsh-project 为 UTF-8 无 BOM；
 #           .githooks/pre-commit 为 LF 换行且无 BOM
@@ -24,6 +24,7 @@
 #   Case 17 dispatch-batch.ps1 批量 -UseWorktree -DryRun 预览与 summarize-runs.ps1 账本汇总
 #   Case 18 新增门禁回归：只读写操作拦截 / 合法 a..b.md 放行 / 章节倒序拦截 / 空 -WorkDir 兜底
 #   Case 19 派发前网关面板锁定模型校验（本地 HttpListener 模拟 /v1/models，未锁定模型 exit 53 / 已锁定放行 / 网关不可达降级）
+#   Case 20 通道自动回退（主模型 exit 124 后自动切换备选模型并成功，账本记录实际模型与回退标记）
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
@@ -34,7 +35,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-$script:CaseTotal = 19
+$script:CaseTotal = 20
 $script:CasePassed = 0
 $script:CaseFailed = 0
 
@@ -1214,7 +1215,8 @@ exit __EXIT_CODE__
             '-Title', '诊断桩53',
             '-WatchScript', $stub53,
             '-OutputRoot', $tmpOut,
-            '-SkipModelCheck'
+            '-SkipModelCheck',
+            '-DisableFallback'
         )
         $result53 = Invoke-PowerShellChild -ArgumentList $args53
 
@@ -1241,7 +1243,8 @@ exit __EXIT_CODE__
             '-Title', '诊断桩125',
             '-WatchScript', $stub125,
             '-OutputRoot', $tmpOut,
-            '-SkipModelCheck'
+            '-SkipModelCheck',
+            '-DisableFallback'
         )
         $result125 = Invoke-PowerShellChild -ArgumentList $args125
 
@@ -1843,7 +1846,8 @@ exit 0
             '-WatchScript', $stubFail,
             '-OutputRoot', $tmpOut,
             '-TaskKey', 'case15-key',
-            '-SkipModelCheck'
+            '-SkipModelCheck',
+            '-DisableFallback'
         )
 
         $r1 = Invoke-PowerShellChild -ArgumentList $failArgs
@@ -1914,7 +1918,8 @@ exit 0
             '-OutputRoot', $tmpOut,
             '-TaskKey', 'case15-key',
             '-ResetCircuit',
-            '-SkipModelCheck'
+            '-SkipModelCheck',
+            '-DisableFallback'
         )
         $r4 = Invoke-PowerShellChild -ArgumentList $resetArgs
         if ($r4.ExitCode -eq 0) {
@@ -2214,7 +2219,7 @@ Get-ChildItem tests -File
             project = 'p'
             mode = 'workspace-write'
             provider = 'magpie'
-            model = 'workbuddy/deepseek-v4.1-flash'
+            model = 'auto/deepseek-v4.1-flash'
             reasoningEffort = 'off'
             timeoutSec = 300
             exitCode = 1
@@ -2572,7 +2577,7 @@ try {
     exit 3
 }
 
-$body = '{"object":"list","data":[{"id":"workbuddy/deepseek-v4.1-flash"},{"id":"codex/gpt-6-luna"}]}'
+$body = '{"object":"list","data":[{"id":"auto/deepseek-v4.1-flash"},{"id":"codex/gpt-6-luna"}]}'
 $payload = [System.Text.Encoding]::UTF8.GetBytes($body)
 [System.IO.File]::WriteAllText($ReadyFile, 'ready')
 
@@ -2722,7 +2727,7 @@ exit 0
             Write-Detail '[FAIL] 输出未命中模型拦截提示'
         }
 
-        if ((Test-TextContains -Text $blocked.Output -Expected 'workbuddy/deepseek-v4.1-flash') -and
+        if ((Test-TextContains -Text $blocked.Output -Expected 'auto/deepseek-v4.1-flash') -and
             (Test-TextContains -Text $blocked.Output -Expected 'codex/gpt-6-luna')) {
             Write-Detail '[PASS] 拦截提示包含当前可用模型清单'
         } else {
@@ -2829,6 +2834,214 @@ exit 0
     Write-CaseVerdict -Index 19 -Title $title -Ok $ok
 }
 
+# ---------------------------------------------------------------- Case 20
+
+function Test-Case20 {
+    $title = '通道自动回退（主模型 exit 124 后切换备选模型并成功）'
+    Write-CaseHeader -Index 20 -Title $title
+
+    $dispatchPath = Join-Path $repoRoot 'scripts\dispatch-dsh.ps1'
+    if (-not [System.IO.File]::Exists($dispatchPath)) {
+        Write-Detail ('[FAIL] 派发脚本不存在: ' + $dispatchPath)
+        Write-CaseVerdict -Index 20 -Title $title -Ok $false
+        return
+    }
+
+    $briefContent = @'
+# 任务目标
+
+验证通道自动回退：主模型返回 exit 124 时自动切换备选通道并成功派发。
+
+# 允许改动文件白名单
+
+无改动（只读侦察）。
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md` 与 `docs/`。
+- 严禁创建、删除或重命名任何文件。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    # 回退桩：主模型返回 124，备选模型返回 0，并逐次记录收到的模型名。
+    $stubContent = @'
+[CmdletBinding()]
+param(
+    [string]$PromptFile,
+    [string]$Title,
+    [string]$WorkDir,
+    [string]$Mode,
+    [string]$Project,
+    [string]$Provider,
+    [string]$Model,
+    [string]$ReasoningEffort,
+    [string]$TimeoutSec,
+    [switch]$Escalated,
+    [string]$TaskKey = '',
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$ExtraArgs
+)
+
+Add-Content -Path '__MODEL_LOG__' -Value $Model -Encoding UTF8
+
+if ($Model -eq 'auto/deepseek-v4.1-flash') {
+    Write-Output '[STUB] primary channel simulated silence timeout'
+    exit 124
+}
+
+if ($Model -eq 'ai-feiyuapi/deepseek-v4.1-flash') {
+    Write-Output '[STUB] fallback channel success'
+    exit 0
+}
+
+Write-Output ('[STUB] unexpected model: ' + $Model)
+exit 9
+'@
+
+    $tempBrief = $null
+    $stubPath = $null
+    $tmpOut = Join-Path $env:TEMP ('dsh-fallback-out-' + [guid]::NewGuid().ToString('N'))
+    $modelLog = Join-Path $env:TEMP ('dsh-fallback-models-' + [guid]::NewGuid().ToString('N') + '.log')
+    $ok = $false
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory($tmpOut)
+        $tempBrief = New-TempBriefFile -Content $briefContent -Prefix 'dsh-brief-fallback'
+        $stubPath = Join-Path $env:TEMP ('dsh-fallback-stub-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText($stubPath, $stubContent.Replace('__MODEL_LOG__', $modelLog), $utf8Bom)
+
+        $dispatchArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case20-fallback',
+            '-WatchScript', $stubPath,
+            '-OutputRoot', $tmpOut,
+            '-SkipModelCheck'
+        )
+        $result = Invoke-PowerShellChild -ArgumentList $dispatchArgs
+
+        $allOk = $true
+
+        if ($result.ExitCode -eq 0) {
+            Write-Detail '[PASS] 自动回退后最终 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 最终退出码 = ' + $result.ExitCode + '（预期 0）')
+        }
+
+        $expectedWarn = '[WARN] 通道 auto/deepseek-v4.1-flash 返回 exit 124，自动回退至备选通道: ai-feiyuapi/deepseek-v4.1-flash'
+        if (Test-TextContains -Text $result.Output -Expected $expectedWarn) {
+            Write-Detail '[PASS] 输出包含自动回退 [WARN] 日志'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未包含自动回退 [WARN] 日志'
+        }
+
+        # 桩脚本应恰好被调用两次：主模型一次、备选模型一次。
+        $models = @()
+        if ([System.IO.File]::Exists($modelLog)) {
+            foreach ($modelLine in [System.IO.File]::ReadAllLines($modelLog, [System.Text.Encoding]::UTF8)) {
+                $cleanModel = $modelLine.Trim().TrimStart([char]0xFEFF)
+                if ($cleanModel.Length -gt 0) {
+                    $models += $cleanModel
+                }
+            }
+        }
+
+        if (($models.Count -eq 2) -and
+            ($models[0] -eq 'auto/deepseek-v4.1-flash') -and
+            ($models[1] -eq 'ai-feiyuapi/deepseek-v4.1-flash')) {
+            Write-Detail '[PASS] 回退重跑仅尝试一次：主模型 -> 备选模型'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 模型调用序列异常: ' + ($models -join ' -> ') + '（预期 auto/deepseek-v4.1-flash -> ai-feiyuapi/deepseek-v4.1-flash）')
+        }
+
+        # 账本须记录实际生效模型与回退标记。
+        $ledgerPath = Join-Path $tmpOut 'runs.jsonl'
+        $runEntry = $null
+        if ([System.IO.File]::Exists($ledgerPath)) {
+            foreach ($ledgerLine in [System.IO.File]::ReadAllLines($ledgerPath, [System.Text.Encoding]::UTF8)) {
+                $trimmedLine = $ledgerLine.Trim()
+                if ($trimmedLine.Length -eq 0) {
+                    continue
+                }
+                $entry = $null
+                try {
+                    $entry = $trimmedLine | ConvertFrom-Json
+                } catch {
+                    $entry = $null
+                }
+                if ($null -eq $entry) {
+                    continue
+                }
+                $eventProperty = $entry.PSObject.Properties['event']
+                if (($null -ne $eventProperty) -and (([string]$eventProperty.Value) -eq 'run')) {
+                    $runEntry = $entry
+                }
+            }
+        }
+
+        $ledgerModel = ''
+        $ledgerFallback = $false
+        $ledgerFallbackFrom = ''
+        if ($null -ne $runEntry) {
+            $modelProperty = $runEntry.PSObject.Properties['model']
+            if ($null -ne $modelProperty) {
+                $ledgerModel = [string]$modelProperty.Value
+            }
+            $fallbackProperty = $runEntry.PSObject.Properties['fallback']
+            if ($null -ne $fallbackProperty) {
+                $ledgerFallback = [bool]$fallbackProperty.Value
+            }
+            $fallbackFromProperty = $runEntry.PSObject.Properties['fallbackFrom']
+            if ($null -ne $fallbackFromProperty) {
+                $ledgerFallbackFrom = [string]$fallbackFromProperty.Value
+            }
+        }
+
+        if (($ledgerModel -eq 'ai-feiyuapi/deepseek-v4.1-flash') -and
+            ($ledgerFallback -eq $true) -and
+            ($ledgerFallbackFrom -eq 'auto/deepseek-v4.1-flash')) {
+            Write-Detail '[PASS] 账本记录实际生效模型与回退标记'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 账本回退留痕异常（model=' + $ledgerModel + ' fallback=' + $ledgerFallback + ' fallbackFrom=' + $ledgerFallbackFrom + '）')
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($result.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [dispatch] ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        Remove-TempBriefFile -Path $tempBrief
+        Remove-TempBriefFile -Path $stubPath
+        if ([System.IO.File]::Exists($modelLog)) {
+            try { [System.IO.File]::Delete($modelLog) } catch { }
+        }
+        if ([System.IO.Directory]::Exists($tmpOut)) {
+            try {
+                [System.IO.Directory]::Delete($tmpOut, $true)
+            } catch {
+                Write-Detail ('[WARN] 临时输出目录清理失败: ' + $_.Exception.Message)
+            }
+        }
+        Write-Detail '[INFO] 临时任务书、回退桩与输出目录已清理'
+    }
+
+    Write-CaseVerdict -Index 20 -Title $title -Ok $ok
+}
+
 # ---------------------------------------------------------------- 主流程
 
 Write-Output '============================================================'
@@ -2858,6 +3071,7 @@ try {
     Test-Case17
     Test-Case18
     Test-Case19
+    Test-Case20
 } catch {
     Write-Output ''
     Write-Output ('[ERROR] 主流程异常: ' + $_.Exception.Message)

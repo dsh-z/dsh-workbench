@@ -32,7 +32,7 @@ param(
 
     [string]$Provider = "magpie",
 
-    [string]$Model = "workbuddy/deepseek-v4.1-flash",
+    [string]$Model = "auto/deepseek-v4.1-flash",
 
     [ValidateSet("off", "minimal", "low", "medium", "high", "xhigh", "max")]
     [string]$ReasoningEffort = "off",

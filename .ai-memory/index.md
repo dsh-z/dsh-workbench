@@ -5,7 +5,7 @@
 - 事实来源：以工作区文件与命令输出为准；看板只展示状态，不作为唯一依据。
 - 产物归档：`output/runs/<yyyyMMdd>/<HHmmss>-<slug>/`（`raw.log` / `receipt.md` / `brief.md`），账本为同级 `runs.jsonl`；`output/` 不入库。
 - 编码红线：所有 `.ps1` 一律 UTF-8 with BOM；`.dsh-project` 与全部 `.md` 一律 UTF-8 无 BOM。
-- 模型范围：仅调用前端面板锁定列表内的模型（`127.0.0.1:3425/v1/models`）；主力 `workbuddy/deepseek-v4.1-flash`（`off`/300s），二线 `codex/gpt-6-luna` / `api1-feiyuapi/gpt-6.2-sol` / `workbuddy/glm-5.3-flash`（`low`/600s）。
+- 模型范围：仅调用前端面板锁定列表内的模型（`127.0.0.1:3425/v1/models`）；主力 `auto/deepseek-v4.1-flash`（备选 `ai-feiyuapi/deepseek-v4.1-flash` / `workbuddy/deepseek-v4.1-flash`，支持 53/124/125 自动回退），只读侦察/简单文件分流 `workbuddy/hy4flash-free`（`off`/300s），二线 `codex/gpt-6-luna` / `api1-feiyuapi/gpt-6.2-sol` / `workbuddy/glm-5.3-flash`（`low`/600s）。
 
 ## 核心入口
 | 入口 | 作用 |
@@ -18,7 +18,7 @@
 | `scripts/run-compact-cmd.ps1` | 压缩长命令输出：通过 ≤15 行 / 失败 ≤40 行，聚焦失败上下文 |
 | `scripts/verify-delivery.ps1` | 两阶段验收：白名单/BOM/语法/锚点硬校验 + `-DispatchReview` 跨模型复核 |
 | `scripts/summarize-runs.ps1` | 账本汇总：阶段总览、二线升级留痕、Token 统计、`/compact` 建议 |
-| `tests/verify-workflow.ps1` | 19 项回归校验（编码、BOM/LF、锚点、模板、反例、门禁、DryRun、批量、worktree、面板锁定校验、账本） |
+| `tests/verify-workflow.ps1` | 20 项回归校验（编码、BOM/LF、锚点、模板、反例、门禁、DryRun、批量、worktree、面板锁定校验、自动回退、账本） |
 
 ## 看板锚点 `.dsh-project`
 - 位于工作区根目录，首行即看板项目名：`反重力指挥dsh`（长度 8，≤ 60）。
@@ -27,7 +27,7 @@
 
 ## 校验与派发
 ```powershell
-# 全量回归：期望末行 [SUMMARY] 19/19 passed，exit 0；任一失败 exit 1
+# 全量回归：期望末行 [SUMMARY] 20/20 passed，exit 0；任一失败 exit 1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
 
 # 生成骨架地图与任务书，再预览派发参数（不拉起看板）

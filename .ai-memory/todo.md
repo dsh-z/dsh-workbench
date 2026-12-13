@@ -22,11 +22,12 @@
 - [x] 11 复检优化清单清零：P1（`reason.kind`/只读否定防绕过/git stderr 容错/批量 UTF-8 解码/`DSH_WATCH_SCRIPT`）与 P2（章节顺序唯一性/`input/` 排除/熔断参数透传/实读回验/Case 18 回归）全部落地，跨模型复核放行，回归 `18/18 passed`。
 - [x] 12 前后端元数据联调：`dispatch-dsh.ps1` 向 `run-dsh-watch.ps1` 透传 `-Escalated` 与 `-TaskKey`，同步更新测试桩与 Case 5 DryRun 断言，回归 `18/18 passed`。
 - [x] 13 面板锁定模型对齐：`dispatch-dsh.ps1` 新增派发前 `127.0.0.1:3425/v1/models` 面板锁定校验（不在列表直接 `exit 53`），二线默认模型统一为 `codex/gpt-6-luna`，新增 Case 19，回归 `19/19 passed`。
+- [x] 14 默认通道优化与自动回退：`dispatch-dsh.ps1` 与 `dispatch-batch.ps1` 默认切换为 `auto/deepseek-v4.1-flash`，新增 53/124/125 自动回退至 `ai-feiyuapi/deepseek-v4.1-flash`/`auto/glm-5.3-flash`，文档分流 `workbuddy/hy4flash-free`，新增 Case 20，回归 `20/20 passed`。
 
 ## 待办（后续演进）
 - [ ] 在 Antigravity 左侧 Projects 中打开本目录，开始独立对话管理。
 
 ## 接续锚点
-- 最近提交：`feat: 对齐面板锁定模型清单并新增派发前网关模型校验（19/19 回归全绿）`。
-- 重开对话先跑：`tests\verify-workflow.ps1`，末行应为 `[SUMMARY] 19/19 passed`。
+- 最近提交：`feat: 默认切换至 auto/deepseek-v4.1-flash 并新增通道自动回退机制（20/20 回归全绿）`。
+- 重开对话先跑：`tests\verify-workflow.ps1`，末行应为 `[SUMMARY] 20/20 passed`。
 - 下一步候选：把看板实派结果补进 `output/runs/` 归档并在 README 增加真实演练记录；任何回归失败先修脚本再看板。
