@@ -2,8 +2,10 @@
 # 反重力指挥 DSH 规范工作台 · 自动化校验（Windows PowerShell 5.1 兼容）
 # 本文件必须保存为 UTF-8 with BOM，否则 PS 5.1 会把中文注释解析成乱码并报语法错误。
 #
-# 覆盖 17 项断言：
-#   Case 1  scripts/*.ps1 与 tests/*.ps1 均为 UTF-8 BOM 且可被 PS 5.1 解析器解析
+# 覆盖 18 项断言：
+#   Case 1  scripts/*.ps1 与 tests/*.ps1 均为 UTF-8 BOM 且可被 PS 5.1 解析器解析；
+#           templates/*.md、docs/*.md、README.md、.dsh-project 为 UTF-8 无 BOM；
+#           .githooks/pre-commit 为 LF 换行且无 BOM
 #   Case 2  .dsh-project 存在、首行非空且长度 <= 60
 #   Case 3  validate-brief.ps1 对两份模板（workspace-write / read-only）传入 -AllowPlaceholders 后均返回 0
 #   Case 4  缺少「# 禁止触碰边界」的临时任务书必须返回非 0
@@ -20,6 +22,7 @@
 #   Case 15 dispatch-dsh.ps1 派发账本与两败自动熔断（exit 126 / -ResetCircuit 放行）
 #   Case 16 verify-delivery.ps1 两阶段交付验收与 run-compact-cmd.ps1 命令降噪封装
 #   Case 17 dispatch-batch.ps1 批量 -UseWorktree -DryRun 预览与 summarize-runs.ps1 账本汇总
+#   Case 18 新增门禁回归：只读写操作拦截 / 合法 a..b.md 放行 / 章节倒序拦截 / 空 -WorkDir 兜底
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
@@ -30,7 +33,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-$script:CaseTotal = 17
+$script:CaseTotal = 18
 $script:CasePassed = 0
 $script:CaseFailed = 0
 
@@ -137,6 +140,45 @@ function Test-TextContains {
     return $false
 }
 
+# 判定文件是否为「UTF-8 无 BOM」且可被严格解码；返回 Ok / Reason。
+function Test-Utf8NoBomFile {
+    param([string]$Path)
+
+    $ok = $false
+    $reason = ''
+
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if (($bytes.Length -ge 3) -and ($bytes[0] -eq 0xEF) -and ($bytes[1] -eq 0xBB) -and ($bytes[2] -eq 0xBF)) {
+            $reason = '存在 UTF-8 BOM'
+        } else {
+            $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+            $null = $strictUtf8.GetString($bytes)
+            $ok = $true
+        }
+    } catch {
+        $reason = '不是合法的 UTF-8 文本: ' + $_.Exception.Message
+    }
+
+    return [pscustomobject]@{
+        Ok     = $ok
+        Reason = $reason
+    }
+}
+
+# 子进程输出是否包含未捕获异常痕迹（PS 5.1 错误记录与崩溃栈特征）。
+function Test-HasUnhandledException {
+    param([string]$Text)
+
+    foreach ($marker in @('At line:', 'CategoryInfo', 'FullyQualifiedErrorId', '未处理的异常', 'Unhandled Exception')) {
+        if (Test-TextContains -Text $Text -Expected $marker) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 # 写入临时任务书（UTF-8 BOM），返回绝对路径。
 function New-TempBriefFile {
     param(
@@ -191,7 +233,7 @@ function Invoke-ValidatorChild {
 # ---------------------------------------------------------------- Case 1
 
 function Test-Case1 {
-    Write-CaseHeader -Index 1 -Title '脚本编码（UTF-8 BOM）与 PS 5.1 语法解析'
+    Write-CaseHeader -Index 1 -Title '脚本 / 文档编码（BOM、LF）与 PS 5.1 语法解析'
 
     $files = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
     foreach ($dirName in @('scripts', 'tests')) {
@@ -208,7 +250,7 @@ function Test-Case1 {
 
     if ($files.Count -eq 0) {
         Write-Detail '[FAIL] 未找到任何待检查的 .ps1 文件'
-        Write-CaseVerdict -Index 1 -Title '脚本编码（UTF-8 BOM）与 PS 5.1 语法解析' -Ok $false
+        Write-CaseVerdict -Index 1 -Title '脚本 / 文档编码（BOM、LF）与 PS 5.1 语法解析' -Ok $false
         return
     }
 
@@ -266,8 +308,97 @@ function Test-Case1 {
         }
     }
 
-    Write-Detail ('共检查 ' + $files.Count + ' 个 .ps1 文件')
-    Write-CaseVerdict -Index 1 -Title '脚本编码（UTF-8 BOM）与 PS 5.1 语法解析' -Ok $allOk
+    # 3) 文档与锚点：templates/*.md、docs/*.md、README.md、.dsh-project 必须 UTF-8 无 BOM。
+    $docFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
+
+    foreach ($docDir in @('templates', 'docs')) {
+        $docDirPath = Join-Path $repoRoot $docDir
+        if (-not [System.IO.Directory]::Exists($docDirPath)) {
+            $allOk = $false
+            Write-Detail ('[FAIL] 文档目录不存在: ' + $docDir)
+            continue
+        }
+
+        $mdFiles = @(Get-ChildItem -Path $docDirPath -Filter '*.md' -File | Sort-Object FullName)
+        if ($mdFiles.Count -eq 0) {
+            $allOk = $false
+            Write-Detail ('[FAIL] 目录下未找到 .md 文件: ' + $docDir)
+            continue
+        }
+
+        foreach ($md in $mdFiles) {
+            $docFiles.Add($md)
+        }
+    }
+
+    foreach ($rootDoc in @('README.md', '.dsh-project')) {
+        $rootDocPath = Join-Path $repoRoot $rootDoc
+        if ([System.IO.File]::Exists($rootDocPath)) {
+            $docFiles.Add((Get-Item -LiteralPath $rootDocPath -Force))
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 文件不存在: ' + $rootDoc)
+        }
+    }
+
+    foreach ($doc in $docFiles) {
+        $docRelPath = Get-RelativePath -FullPath $doc.FullName
+        $docCheck = Test-Utf8NoBomFile -Path $doc.FullName
+        if ($docCheck.Ok) {
+            Write-Detail ('[PASS] ' + $docRelPath + ' (UTF-8 无 BOM)')
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] ' + $docRelPath + ' ' + $docCheck.Reason + '（文档必须 UTF-8 无 BOM）')
+        }
+    }
+
+    # 4) .githooks/pre-commit：LF 换行（不得含 CRLF）且无 BOM。
+    $hookPath = Join-Path $repoRoot '.githooks\pre-commit'
+    $hookRelPath = '.githooks/pre-commit'
+
+    if (-not [System.IO.File]::Exists($hookPath)) {
+        $allOk = $false
+        Write-Detail ('[FAIL] ' + $hookRelPath + ' 不存在')
+    } else {
+        $hookOk = $true
+        try {
+            $hookBytes = [System.IO.File]::ReadAllBytes($hookPath)
+
+            if (($hookBytes.Length -ge 3) -and ($hookBytes[0] -eq 0xEF) -and ($hookBytes[1] -eq 0xBB) -and ($hookBytes[2] -eq 0xBF)) {
+                $hookOk = $false
+                Write-Detail ('[FAIL] ' + $hookRelPath + ' 存在 UTF-8 BOM（钩子必须无 BOM）')
+            }
+
+            $crCount = 0
+            for ($i = 0; $i -lt $hookBytes.Length; $i++) {
+                if ($hookBytes[$i] -eq 0x0D) {
+                    $crCount = $crCount + 1
+                }
+            }
+
+            if ($crCount -gt 0) {
+                $hookOk = $false
+                Write-Detail ('[FAIL] ' + $hookRelPath + ' 含 ' + $crCount + ' 个 CR 字节（必须 LF 换行，不得 CRLF）')
+            } elseif ($hookOk) {
+                $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+                $null = $strictUtf8.GetString($hookBytes)
+            }
+
+            if ($hookOk) {
+                Write-Detail ('[PASS] ' + $hookRelPath + ' (LF, 无 BOM)')
+            }
+        } catch {
+            $hookOk = $false
+            Write-Detail ('[FAIL] ' + $hookRelPath + ' 检查失败: ' + $_.Exception.Message)
+        }
+
+        if (-not $hookOk) {
+            $allOk = $false
+        }
+    }
+
+    Write-Detail ('共检查 ' + $files.Count + ' 个 .ps1 文件与 ' + $docFiles.Count + ' 个文档文件')
+    Write-CaseVerdict -Index 1 -Title '脚本 / 文档编码（BOM、LF）与 PS 5.1 语法解析' -Ok $allOk
 }
 
 # ---------------------------------------------------------------- Case 2
@@ -1425,10 +1556,10 @@ function Test-Case14 {
         )
         $soft = Invoke-PowerShellChild -ArgumentList $softArgs
         if (($soft.ExitCode -eq 0) -and (Test-TextContains -Text $soft.Output -Expected '[WARN]')) {
-            Write-Detail '[PASS] 超 25 行默认返回 exit 0 且含 [WARN]'
+            Write-Detail '[PASS] 超 20 行默认返回 exit 0 且含 [WARN]'
         } else {
             $allOk = $false
-            Write-Detail ('[FAIL] 超 25 行软告警断言失败（exit=' + $soft.ExitCode + '）')
+            Write-Detail ('[FAIL] 超 20 行软告警断言失败（exit=' + $soft.ExitCode + '）')
         }
 
         # 2) -StrictSize 严格门禁：返回非 0。
@@ -2142,6 +2273,202 @@ Get-ChildItem tests -File
     Write-CaseVerdict -Index 17 -Title $title -Ok $ok
 }
 
+# ---------------------------------------------------------------- Case 18
+
+function Test-Case18 {
+    $title = '新增门禁：只读写操作 / 合法 a..b.md / 章节倒序 / 空 -WorkDir 兜底'
+    Write-CaseHeader -Index 18 -Title $title
+
+    $validatorPath = Join-Path $repoRoot 'scripts\validate-brief.ps1'
+    $repomapPath = Join-Path $repoRoot 'scripts\build-repomap.ps1'
+    $summaryPath = Join-Path $repoRoot 'scripts\summarize-runs.ps1'
+
+    $missingPaths = @()
+    foreach ($requiredPath in @($validatorPath, $repomapPath, $summaryPath)) {
+        if (-not [System.IO.File]::Exists($requiredPath)) {
+            $missingPaths = $missingPaths + $requiredPath
+        }
+    }
+
+    if ($missingPaths.Count -gt 0) {
+        Write-Detail ('[FAIL] 脚本缺失: ' + ($missingPaths -join '、'))
+        Write-CaseVerdict -Index 18 -Title $title -Ok $false
+        return
+    }
+
+    # a) 只读模式：写操作动词紧邻文件名，同行后续出现「不得删除」也必须拦截。
+    $readOnlyBrief = @'
+# 任务目标
+
+验证只读模式白名单中的写操作不会被同行的否定词掩盖。
+
+# 允许改动文件白名单
+
+- 修改 scripts\a.ps1（不得删除其他文件）
+
+# 禁止触碰边界
+
+- 严禁修改白名单之外的文件。
+
+# 指定验收命令
+
+Get-ChildItem scripts -File
+'@
+
+    # b-1) workspace-write：a..b.md 是合法文件名，不得被 .. 路径回溯规则误伤。
+    $dottedNameBrief = @'
+# 任务目标
+
+验证白名单中的合法文件名 a..b.md 不被误判为路径回溯。
+
+# 允许改动文件白名单
+
+- a..b.md
+
+# 禁止触碰边界
+
+- 严禁修改白名单之外的文件。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    # b-2) workspace-write：必填章节倒序必须拦截。
+    $reversedBrief = @'
+# 任务目标
+
+验证必填章节倒序（禁止触碰边界先于允许改动文件白名单）会被拦截。
+
+# 禁止触碰边界
+
+- 严禁修改白名单之外的文件。
+
+# 允许改动文件白名单
+
+- a..b.md
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    $tempReadOnly = $null
+    $tempDotted = $null
+    $tempReversed = $null
+    $ok = $false
+
+    try {
+        $tempReadOnly = New-TempBriefFile -Content $readOnlyBrief -Prefix 'dsh-brief-case18-readonly'
+        $tempDotted = New-TempBriefFile -Content $dottedNameBrief -Prefix 'dsh-brief-case18-dotted'
+        $tempReversed = New-TempBriefFile -Content $reversedBrief -Prefix 'dsh-brief-case18-reversed'
+
+        $allOk = $true
+
+        # a) 只读模式拦截写操作：exit 1。
+        $readOnlyResult = Invoke-ValidatorChild -PromptPath $tempReadOnly -Mode 'read-only'
+        if ($readOnlyResult.ExitCode -eq 1) {
+            Write-Detail '[PASS] 只读模式拦截「- 修改 scripts\a.ps1（不得删除其他文件）」返回 exit 1'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 只读模式写操作拦截断言失败（exit=' + $readOnlyResult.ExitCode + '，预期 1）')
+        }
+
+        if (Test-TextContains -Text $readOnlyResult.Output -Expected '只读模式白名单不得声明写操作') {
+            Write-Detail '[PASS] 输出指出只读模式白名单不得声明写操作'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未命中只读模式写操作提示'
+        }
+
+        # b-1) 合法文件名 a..b.md 放行：exit 0。
+        $dottedResult = Invoke-ValidatorChild -PromptPath $tempDotted -Mode 'workspace-write'
+        if ($dottedResult.ExitCode -eq 0) {
+            Write-Detail '[PASS] 合法文件名「- a..b.md」放行，返回 exit 0'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 合法文件名 a..b.md 被误拦（exit=' + $dottedResult.ExitCode + '，预期 0）')
+        }
+
+        # b-2) 章节倒序拦截：exit 1。
+        $reversedResult = Invoke-ValidatorChild -PromptPath $tempReversed -Mode 'workspace-write'
+        if ($reversedResult.ExitCode -eq 1) {
+            Write-Detail '[PASS] 章节倒序返回 exit 1（预期拦截）'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 章节倒序拦截断言失败（exit=' + $reversedResult.ExitCode + '，预期 1）')
+        }
+
+        if (Test-TextContains -Text $reversedResult.Output -Expected '章节顺序错误') {
+            Write-Detail '[PASS] 输出指出必填章节顺序错误'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未命中章节顺序错误提示'
+        }
+
+        # c) 空 -WorkDir：两个脚本都必须 exit 1 且不抛未捕获异常。
+        $emptyWorkDirCases = @(
+            [pscustomobject]@{
+                Name = "build-repomap.ps1 -WorkDir ''"
+                Path = $repomapPath
+            },
+            [pscustomobject]@{
+                Name = "summarize-runs.ps1 -WorkDir ''"
+                Path = $summaryPath
+            }
+        )
+
+        foreach ($emptyCase in $emptyWorkDirCases) {
+            # PS 5.1 原生参数绑定会吞掉数组中的空字符串（子进程只收到 -WorkDir），
+            # 这里改用 -Command 显式构造空串，确保被调脚本真正拿到 -WorkDir ''。
+            $emptyCommand = "& '" + $emptyCase.Path + "' -WorkDir ''"
+            $emptyArgs = @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                '-Command', $emptyCommand
+            )
+            $emptyResult = Invoke-PowerShellChild -ArgumentList $emptyArgs
+
+            if ($emptyResult.ExitCode -eq 1) {
+                Write-Detail ('[PASS] ' + $emptyCase.Name + ' 返回 exit 1')
+            } else {
+                $allOk = $false
+                Write-Detail ('[FAIL] ' + $emptyCase.Name + ' 返回 exit ' + $emptyResult.ExitCode + '（预期 1）')
+            }
+
+            if (Test-HasUnhandledException -Text $emptyResult.Output) {
+                $allOk = $false
+                Write-Detail ('[FAIL] ' + $emptyCase.Name + ' 抛出未捕获异常')
+            } else {
+                Write-Detail ('[PASS] ' + $emptyCase.Name + ' 无未捕获异常（优雅报错）')
+            }
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($readOnlyResult.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [read-only] ' + $line.Trim())
+            }
+            foreach ($line in @(($dottedResult.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [a..b.md]   ' + $line.Trim())
+            }
+            foreach ($line in @(($reversedResult.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [reversed]  ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        Remove-TempBriefFile -Path $tempReadOnly
+        Remove-TempBriefFile -Path $tempDotted
+        Remove-TempBriefFile -Path $tempReversed
+        Write-Detail '[INFO] 临时产物已清理'
+    }
+
+    Write-CaseVerdict -Index 18 -Title $title -Ok $ok
+}
+
 # ---------------------------------------------------------------- 主流程
 
 Write-Output '============================================================'
@@ -2169,6 +2496,7 @@ try {
     Test-Case15
     Test-Case16
     Test-Case17
+    Test-Case18
 } catch {
     Write-Output ''
     Write-Output ('[ERROR] 主流程异常: ' + $_.Exception.Message)

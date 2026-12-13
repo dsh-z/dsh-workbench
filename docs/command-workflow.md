@@ -127,7 +127,7 @@ pwsh -NoProfile -File .\run-dsh-watch.ps1 `
 
 ### 5.5 账本与自动熔断
 
-- 每次派发向 `output/runs/<日期>/runs.jsonl` 追加一行：退出码、耗时、Token、模型与 `escalated` 二线升级标记、`taskKey`、日志路径。
+- 每次派发向 `output/runs/runs.jsonl` 追加一行：退出码、耗时、Token、模型与 `escalated` 二线升级标记、`taskKey`、日志路径。
 - 同一任务键连续失败 2 次（`-MaxConsecutiveFailures` 默认 2）即自动熔断：不发起派发，直接 `exit 126` 并打印最近失败与日志路径；确认已拆分或升级后加 `-ResetCircuit` 写入重置记录再重派。
 - `scripts/run-compact-cmd.ps1` 压缩长命令输出（默认通过 ≤15 行、失败 ≤40 行），聚焦失败上下文，减少上下文占用。
 

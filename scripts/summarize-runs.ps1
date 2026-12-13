@@ -13,6 +13,7 @@ param(
     [string]$LedgerPath = "",
     [string]$Date = "",
     [ValidateRange(1, 500)][int]$Last = 20,
+    [ValidateRange(1, 10)][int]$MaxConsecutiveFailures = 2,
     [string]$OutFile = "",
     [switch]$NoWrite
 )
@@ -216,6 +217,11 @@ function Format-Percent {
 }
 
 # ---------------------------------------------------------------- 路径与参数
+
+if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+    Write-Output '[FAIL] 参数 -WorkDir 不能为空，请传入有效的项目目录。'
+    exit 1
+}
 
 $baseDir = [System.IO.Path]::GetFullPath($WorkDir)
 if ([string]::IsNullOrWhiteSpace($LedgerPath)) {
@@ -455,7 +461,7 @@ foreach ($record in $records) {
 $circuitWarnings = New-Object System.Collections.ArrayList
 foreach ($taskKey in @($streaks.Keys)) {
     $count = [int]$streaks[$taskKey]
-    if ($count -lt 2) {
+    if ($count -lt $MaxConsecutiveFailures) {
         continue
     }
 

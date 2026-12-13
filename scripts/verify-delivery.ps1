@@ -386,14 +386,32 @@ function Get-GitChangedFiles {
     param([string]$Root)
 
     $lines = @()
+    $gitRaw = @()
+    $gitExitCode = -1
+    $savedEap = $ErrorActionPreference
+
+    # git 可能把 warning 等提示写到 stderr；在 EAP=Stop 下原生命令的 stderr 会被
+    # 包装成 ErrorRecord（RemoteException）抛出，故局部降级为 Continue 并手动判定退出码。
     try {
-        $lines = @(& git -C $Root status --porcelain 2>$null)
+        $ErrorActionPreference = 'Continue'
+        $gitRaw = @(& git -C $Root status --porcelain 2>&1)
+        $gitExitCode = $LASTEXITCODE
     } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $savedEap
+    }
+
+    if (($null -eq $gitExitCode) -or ($gitExitCode -ne 0)) {
         return $null
     }
 
-    if ($LASTEXITCODE -ne 0) {
-        return $null
+    # 2>&1 会把 stderr 混入成功流，这里过滤掉 ErrorRecord，只保留正常字符串行。
+    foreach ($rawItem in $gitRaw) {
+        if ($rawItem -is [System.Management.Automation.ErrorRecord]) {
+            continue
+        }
+        $lines = $lines + [string]$rawItem
     }
 
     $result = New-Object 'System.Collections.Generic.List[string]'
@@ -725,13 +743,32 @@ while ([System.IO.File]::Exists($reviewPath)) {
 }
 
 $diffStatText = ''
+$diffRaw = @()
+$diffExitCode = -1
+$diffSavedEap = $ErrorActionPreference
+
+# 与 Get-GitChangedFiles 同理：EAP=Stop 下 git 的 stderr 会抛 RemoteException，
+# 这里同样局部降级为 Continue、过滤 ErrorRecord，并仍以退出码判定成败。
 try {
-    $diffRaw = @(& git -C $WorkDir diff --stat 2>$null)
-    if ($null -ne $diffRaw) {
-        $diffStatText = (($diffRaw | ForEach-Object { [string]$_ }) -join "`r`n").Trim()
-    }
+    $ErrorActionPreference = 'Continue'
+    $diffRaw = @(& git -C $WorkDir diff --stat 2>&1)
+    $diffExitCode = $LASTEXITCODE
 } catch {
-    $diffStatText = ''
+    $diffRaw = @()
+    $diffExitCode = -1
+} finally {
+    $ErrorActionPreference = $diffSavedEap
+}
+
+if ($diffExitCode -eq 0) {
+    $diffLines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($diffItem in $diffRaw) {
+        if ($diffItem -is [System.Management.Automation.ErrorRecord]) {
+            continue
+        }
+        $diffLines.Add([string]$diffItem)
+    }
+    $diffStatText = (($diffLines) -join "`r`n").Trim()
 }
 
 if ([string]::IsNullOrWhiteSpace($diffStatText)) {
@@ -807,8 +844,46 @@ try {
 
 $reviewRelPath = Get-RelativePathToRoot -FullPath $reviewPath -Root $WorkDir
 $reviewRelPath = $reviewRelPath -replace '/', '\'
-Write-Pass ('已生成只读 Review 任务书: ' + $reviewPath)
-Write-Pass 'Review 任务书为 UTF-8 无 BOM，且未包含中文尖括号占位符'
+Write-Info ('已生成只读 Review 任务书: ' + $reviewPath)
+
+# 实读回验：确认落盘的 Review 任务书确为 UTF-8 无 BOM，且无残留的中文尖括号占位符。
+$reviewBytes = $null
+$reviewReadError = ''
+try {
+    $reviewBytes = [System.IO.File]::ReadAllBytes($reviewPath)
+} catch {
+    $reviewReadError = $_.Exception.Message
+}
+
+$reviewHasBom = $true
+$reviewHasChinesePlaceholder = $true
+
+if ($null -ne $reviewBytes) {
+    if ($reviewBytes.Length -lt 3) {
+        $reviewHasBom = $false
+    } else {
+        $reviewHasBom = (($reviewBytes[0] -eq 0xEF) -and ($reviewBytes[1] -eq 0xBB) -and ($reviewBytes[2] -eq 0xBF))
+    }
+
+    $reviewText = $utf8NoBom.GetString($reviewBytes)
+    if (($reviewText.Length -gt 0) -and ($reviewText[0] -eq [char]0xFEFF)) {
+        $reviewText = $reviewText.Substring(1)
+    }
+    $reviewHasChinesePlaceholder = [System.Text.RegularExpressions.Regex]::IsMatch(
+        $reviewText,
+        '<[^>\r\n]*[\u4e00-\u9fff][^>\r\n]*>'
+    )
+}
+
+if ($null -eq $reviewBytes) {
+    Write-Fail ('Review 任务书回读失败: ' + $reviewReadError)
+} elseif ($reviewHasBom) {
+    Write-Fail 'Review 任务书回读发现 UTF-8 BOM（EF BB BF），应为无 BOM'
+} elseif ($reviewHasChinesePlaceholder) {
+    Write-Fail 'Review 任务书回读发现中文尖括号占位符（<...>），须替换为实际内容'
+} else {
+    Write-Pass 'Review 任务书回读通过：UTF-8 无 BOM，且未包含中文尖括号占位符'
+}
 
 $dispatchPath = Join-Path $PSScriptRoot 'dispatch-dsh.ps1'
 if (-not [System.IO.File]::Exists($dispatchPath)) {
@@ -822,10 +897,11 @@ $previewParts = @(
     'powershell',
     '-NoProfile',
     '-ExecutionPolicy', 'Bypass',
-    '-File', 'scripts\dispatch-dsh.ps1',
+    '-File', (Format-CommandArg -Value (Join-Path $WorkDir 'scripts\dispatch-dsh.ps1')),
     '-PromptFile', (Format-CommandArg -Value $reviewRelPath),
     '-Title', (Format-CommandArg -Value $reviewTitle),
     '-WorkDir', (Format-CommandArg -Value $WorkDir),
+    '-Provider', 'magpie',
     '-Mode', 'read-only',
     '-Model', $ReviewModel,
     '-ReasoningEffort', 'low',

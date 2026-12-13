@@ -17,7 +17,7 @@
 | `scripts/run-compact-cmd.ps1` | 压缩长命令输出：通过 ≤15 行 / 失败 ≤40 行，聚焦失败上下文 |
 | `scripts/verify-delivery.ps1` | 两阶段验收：白名单/BOM/语法/锚点硬校验 + `-DispatchReview` 跨模型复核 |
 | `scripts/summarize-runs.ps1` | 账本汇总：阶段总览、二线升级留痕、Token 统计、`/compact` 建议 |
-| `tests/verify-workflow.ps1` | 17 项回归校验（编码、锚点、模板、反例、DryRun、批量、worktree、账本） |
+| `tests/verify-workflow.ps1` | 18 项回归校验（编码、BOM/LF、锚点、模板、反例、门禁、DryRun、批量、worktree、账本） |
 
 ## 看板锚点 `.dsh-project`
 - 位于工作区根目录，首行即看板项目名：`反重力指挥dsh`（长度 8，≤ 60）。
@@ -26,7 +26,7 @@
 
 ## 校验与派发
 ```powershell
-# 全量回归：期望末行 [SUMMARY] 17/17 passed，exit 0；任一失败 exit 1
+# 全量回归：期望末行 [SUMMARY] 18/18 passed，exit 0；任一失败 exit 1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
 
 # 生成骨架地图与任务书，再预览派发参数（不拉起看板）
@@ -47,4 +47,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\summarize-runs.ps1
 - 中文路径工作区下不要用 `-Command` 拼字符串调子脚本，引号与控制台编码会二次破坏参数；统一 `-File` + 参数数组。
 - **默认回执蒸馏**：`dispatch-dsh.ps1` 不再把完整流式输出打到终端，完整内容在 `raw.log`；排查要在 `receipt.md` 之后读 `raw.log`，需要实时全量时加 `-RawStream`。
 - **两败自动熔断**：同一 `taskKey` 连续失败 2 次，派发前直接 `exit 126`（不发起看板任务）；先拆小/升级模型，确认后加 `-ResetCircuit` 写重置记录再重派。
-- **测试隔离**：回归与演练必须传临时目录 `-OutputRoot`（如 `output/runs-test`），否则会向真实 `runs.jsonl` 追加失败记录，触发假熔断。
+- **测试隔离**：回归与演练必须使用 `$env:TEMP` 或传临时目录 `-OutputRoot`（如 `output/runs-test`），否则会向真实 `runs.jsonl` 追加失败记录，触发假熔断。

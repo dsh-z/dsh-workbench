@@ -98,6 +98,7 @@ function Get-SectionInfo {
         Found         = ($headingIndex -ge 0)
         HasBody       = $hasBody
         FirstBodyLine = $firstBodyLine
+        Index         = $headingIndex
     }
 }
 
@@ -204,13 +205,120 @@ if ($canAnalyze) {
         }
     }
 
+    # 必填章节顺序：任务目标 -> 允许改动文件白名单 -> 禁止触碰边界，必须严格先此后彼。
+    $orderedSections = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($sectionTitle in $requiredSections) {
+        $sectionInfo = Get-SectionInfo -Lines $lines -Title $sectionTitle
+        if ($sectionInfo.Found) {
+            $orderedSections.Add([pscustomobject]@{
+                Title = $sectionTitle
+                Index = $sectionInfo.Index
+            })
+        }
+    }
+
+    if ($orderedSections.Count -eq $requiredSections.Count) {
+        $orderOk = $true
+        $previousIndex = -1
+        foreach ($ordered in $orderedSections) {
+            if ($ordered.Index -le $previousIndex) {
+                $orderOk = $false
+                break
+            }
+            $previousIndex = $ordered.Index
+        }
+
+        $actualOrder = (($orderedSections | ForEach-Object { '# ' + $_.Title + '（第 ' + ($_.Index + 1) + ' 行）' }) -join ' -> ')
+        if ($orderOk) {
+            Add-CheckResult -Ok $true -Message ("必填章节顺序正确: " + $actualOrder)
+        } else {
+            Add-CheckResult -Ok $false -Message ("必填章节顺序错误，必须按「任务目标 -> 允许改动文件白名单 -> 禁止触碰边界」先后排列；实际: " + $actualOrder)
+        }
+    }
+
+    # 一级标题唯一性：同名 "# " 标题不得重复出现（跳过 ``` 围栏代码块内的行）。
+    $levelOneTitles = New-Object 'System.Collections.Generic.List[object]'
+    $inFenceBlock = $false
+
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $headingLine = $lines[$i]
+
+        if ($headingLine.Trim().StartsWith('```')) {
+            $inFenceBlock = -not $inFenceBlock
+            continue
+        }
+
+        if ($inFenceBlock) {
+            continue
+        }
+
+        if ($headingLine -match '^#\s+(.+?)\s*$') {
+            $levelOneTitles.Add([pscustomobject]@{
+                Title = $Matches[1].Trim()
+                Line  = ($i + 1)
+            })
+        }
+    }
+
+    $titleStats = @{}
+    foreach ($heading in $levelOneTitles) {
+        if ($titleStats.ContainsKey($heading.Title)) {
+            $titleStats[$heading.Title].Count = $titleStats[$heading.Title].Count + 1
+            $titleStats[$heading.Title].Lines.Add($heading.Line)
+        } else {
+            $headingLines = New-Object 'System.Collections.Generic.List[int]'
+            $headingLines.Add($heading.Line)
+            $titleStats[$heading.Title] = [pscustomobject]@{
+                Count = 1
+                Lines = $headingLines
+            }
+        }
+    }
+
+    $duplicateHits = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($titleKey in @($titleStats.Keys | Sort-Object)) {
+        $stat = $titleStats[$titleKey]
+        if ($stat.Count -gt 1) {
+            $lineText = (($stat.Lines | ForEach-Object { [string]$_ }) -join '、')
+            $duplicateHits.Add('# ' + $titleKey + '（第 ' + $lineText + ' 行）')
+        }
+    }
+
+    if ($duplicateHits.Count -eq 0) {
+        Add-CheckResult -Ok $true -Message ("一级标题唯一（共 " + $levelOneTitles.Count + " 个 # 标题，无重名）")
+    } else {
+        Add-CheckResult -Ok $false -Message ("一级标题存在重名，同名 # 标题只能出现一次 -> " + ($duplicateHits -join ' | '))
+    }
+
+    # workspace-write 必须写明具体要求：优先 # 具体要求，其次 # 任务要求，正文不得为空。
+    if ($Mode -eq "workspace-write") {
+        $requirementTitle = "具体要求"
+        $requirementSection = Get-SectionInfo -Lines $lines -Title $requirementTitle
+
+        if (-not $requirementSection.Found) {
+            $requirementTitle = "任务要求"
+            $requirementSection = Get-SectionInfo -Lines $lines -Title $requirementTitle
+        }
+
+        if (-not $requirementSection.Found) {
+            Add-WarnResult ("Mode=workspace-write 建议包含 # 具体要求 或 # 任务要求（作为逐条自检依据），当前缺失")
+        } elseif ($requirementSection.HasBody) {
+            Add-CheckResult -Ok $true -Message ("章节正文非空: # " + $requirementTitle)
+        } else {
+            Add-CheckResult -Ok $false -Message ("章节正文为空: # " + $requirementTitle + "（Mode=workspace-write 必须写明具体要求）")
+        }
+    }
+
     # 白名单深层校验：列表项必须是精确文件路径；只读模式下不得声明写操作。
     $whitelistRange = Get-SectionRange -Lines $lines -Title "允许改动文件白名单"
 
     if ($whitelistRange.Found) {
         $listItemPattern = '^\s*[-*]\s+'
         $writeKeywords = @('新建', '修改', '覆写', '删除', '新增', '写入')
-        $negationKeywords = @('无', '不', '严禁', '禁止', '仅只读')
+        # 写操作动词必须紧邻这些否定词之后才算被否定（不得/禁止/严禁/不要 先于 不 判定）。
+        $negationKeywords = @('不得', '禁止', '严禁', '不要', '不', '无', '非')
+        # 整行只读声明前缀：命中即整行豁免，不再逐词判定。
+        $readOnlyStatementPrefixes = @('无改动', '不修改', '仅只读', '禁止', '严禁', '无')
         $wildcardHits = New-Object 'System.Collections.Generic.List[string]'
         $readOnlyWriteHits = New-Object 'System.Collections.Generic.List[string]'
 
@@ -225,31 +333,65 @@ if ($canAnalyze) {
             # 1) 列表项禁止 * 通配符与 .. 路径回溯。
             if ($line -match $listItemPattern) {
                 $itemText = ($line -replace $listItemPattern, '')
-                if (($itemText -match '\*') -or ($itemText -match '\.\.')) {
+                if (($itemText -match '\*') -or ($itemText -match '(^|[\\/])\.\.([\\/]|$)')) {
                     $wildcardHits.Add("第 " + $lineNo + " 行: " + $line.Trim())
                 }
             }
 
-            # 2) 只读模式：列表项与非否定正文不得声明写操作。
-            if ($Mode -eq "read-only") {
-                $writeOp = ""
-                foreach ($keyword in $writeKeywords) {
-                    if ($line.IndexOf($keyword, [System.StringComparison]::Ordinal) -ge 0) {
-                        $writeOp = $keyword
+            # 2) 只读模式：仅「整行只读声明」或「动词紧邻否定词」才豁免，避免整行被一个“不”字整体放过。
+            #    引用块（> 开头）是模板中的说明性注解而非白名单条目，不参与写操作判定。
+            $isAnnotationLine = ($line -match '^\s*>')
+            if (($Mode -eq "read-only") -and (-not $isAnnotationLine)) {
+                $statementText = $line.Trim()
+                if ($line -match $listItemPattern) {
+                    $statementText = ($line -replace $listItemPattern, '').Trim()
+                }
+
+                $isReadOnlyStatement = $false
+                foreach ($prefix in $readOnlyStatementPrefixes) {
+                    if ($statementText.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
+                        $isReadOnlyStatement = $true
                         break
                     }
                 }
 
-                if ($writeOp.Length -gt 0) {
-                    $negated = $false
-                    foreach ($negation in $negationKeywords) {
-                        if ($line.IndexOf($negation, [System.StringComparison]::Ordinal) -ge 0) {
-                            $negated = $true
+                if (-not $isReadOnlyStatement) {
+                    $writeOp = ""
+
+                    foreach ($keyword in $writeKeywords) {
+                        $searchIndex = 0
+
+                        while ($searchIndex -lt $line.Length) {
+                            $hitIndex = $line.IndexOf($keyword, $searchIndex, [System.StringComparison]::Ordinal)
+
+                            if ($hitIndex -lt 0) {
+                                break
+                            }
+
+                            # 只承认紧邻在否定词之后的动词，例如「不修改」「禁止删除」。
+                            $headText = $line.Substring(0, $hitIndex)
+                            $negatedHere = $false
+                            foreach ($negation in $negationKeywords) {
+                                if ($headText.EndsWith($negation, [System.StringComparison]::Ordinal)) {
+                                    $negatedHere = $true
+                                    break
+                                }
+                            }
+
+                            if (-not $negatedHere) {
+                                $writeOp = $keyword
+                                break
+                            }
+
+                            $searchIndex = $hitIndex + $keyword.Length
+                        }
+
+                        if ($writeOp.Length -gt 0) {
                             break
                         }
                     }
 
-                    if (-not $negated) {
+                    if ($writeOp.Length -gt 0) {
                         $readOnlyWriteHits.Add("第 " + $lineNo + " 行（" + $writeOp + "）: " + $line.Trim())
                     }
                 }

@@ -57,10 +57,27 @@ param(
     [string]$WorktreeRoot = "",
 
     # 默认保留含改动的 worktree 以便核对合入；无改动且成功者未指定本开关时自动清理。
-    [switch]$KeepWorktree
+    [switch]$KeepWorktree,
+
+    # 透传给 dispatch-dsh.ps1：任务熔断键；留空则由 dispatch-dsh.ps1 按任务书名推导。
+    # 批量多路时每路自动追加 -idxN 后缀，避免多份任务书共用同一熔断计数。
+    [string]$TaskKey = "",
+
+    # 透传给 dispatch-dsh.ps1：连续失败多少次触发熔断。
+    [ValidateRange(1, 10)]
+    [int]$MaxConsecutiveFailures = 2,
+
+    # 透传给 dispatch-dsh.ps1：派发前重置该任务键的熔断计数。
+    [switch]$ResetCircuit,
+
+    # 透传给 dispatch-dsh.ps1：跳过熔断门禁（排障用）。
+    [switch]$DisableCircuitBreaker
 )
 
 $ErrorActionPreference = "Stop"
+
+# 子进程输出统一按「原始字节 → 解码」处理，编码对象只建一次。
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Resolve-FullPath {
     param([string]$Path)
@@ -139,6 +156,37 @@ function Format-ProcessArg {
 
     [void]$builder.Append('"')
     return $builder.ToString()
+}
+
+# 解码子进程原始字节：优先严格 UTF-8，失败则按系统 ANSI 代码页（兼容 5.1 中文输出）。
+function ConvertFrom-OutputBytes {
+    param([byte[]]$Bytes)
+
+    if (($null -eq $Bytes) -or ($Bytes.Length -eq 0)) {
+        return ''
+    }
+
+    $offset = 0
+    if (($Bytes.Length -ge 3) -and ($Bytes[0] -eq 0xEF) -and ($Bytes[1] -eq 0xBB) -and ($Bytes[2] -eq 0xBF)) {
+        $offset = 3
+    }
+    $count = $Bytes.Length - $offset
+
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    try {
+        return $strictUtf8.GetString($Bytes, $offset, $count)
+    } catch {
+        $ansiEncoding = $null
+        try {
+            $ansiEncoding = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
+        } catch {
+            $ansiEncoding = $null
+        }
+        if ($null -ne $ansiEncoding) {
+            return $ansiEncoding.GetString($Bytes, $offset, $count)
+        }
+        return (New-Object System.Text.UTF8Encoding($false)).GetString($Bytes, $offset, $count)
+    }
 }
 
 # 解析任务书「# 允许改动文件白名单」章节中的列表项，返回规范化绝对路径。
@@ -266,7 +314,11 @@ function Get-DispatchArgumentList {
         [string]$Effort,
         [int]$TimeoutSeconds,
         [switch]$RawStream,
-        [string]$OutputRoot
+        [string]$OutputRoot,
+        [string]$TaskKey = "",
+        [int]$MaxConsecutiveFailures = 0,
+        [switch]$ResetCircuit,
+        [switch]$DisableCircuitBreaker
     )
 
     $dispatchArgs = @(
@@ -296,7 +348,44 @@ function Get-DispatchArgumentList {
         $dispatchArgs = $dispatchArgs + @("-OutputRoot", $OutputRoot)
     }
 
+    if (-not [string]::IsNullOrWhiteSpace($TaskKey)) {
+        $dispatchArgs = $dispatchArgs + @("-TaskKey", $TaskKey)
+    }
+
+    # 0 表示未显式指定，交由 dispatch-dsh.ps1 使用自身默认值。
+    if ($MaxConsecutiveFailures -gt 0) {
+        $dispatchArgs = $dispatchArgs + @("-MaxConsecutiveFailures", [string]$MaxConsecutiveFailures)
+    }
+
+    if ($ResetCircuit) {
+        $dispatchArgs = $dispatchArgs + @("-ResetCircuit")
+    }
+
+    if ($DisableCircuitBreaker) {
+        $dispatchArgs = $dispatchArgs + @("-DisableCircuitBreaker")
+    }
+
     return $dispatchArgs
+}
+
+# 每路熔断键：批量多路时在基键后追加 -idxN，保证各任务独立计数。
+function Get-RouteTaskKey {
+    param(
+        [string]$BaseTaskKey,
+        [int]$RouteIndex,
+        [int]$RouteCount
+    )
+
+    if ([string]::IsNullOrWhiteSpace($BaseTaskKey)) {
+        return ''
+    }
+
+    $trimmedKey = $BaseTaskKey.Trim()
+    if ($RouteCount -le 1) {
+        return $trimmedKey
+    }
+
+    return ($trimmedKey + '-idx' + ($RouteIndex + 1))
 }
 
 # 批次时间戳：worktree 目录与补丁文件命名共用，避免同秒重名冲突。
@@ -572,6 +661,8 @@ if ($DryRun) {
             $previewWorkDir = Join-Path $worktreeRoot ($batchStamp + "-idx" + ($i + 1))
         }
 
+        $routeTaskKey = Get-RouteTaskKey -BaseTaskKey $TaskKey -RouteIndex $i -RouteCount $fileCount
+
         $dispatchArgs = Get-DispatchArgumentList `
             -DispatchScript (Join-Path $PSScriptRoot "dispatch-dsh.ps1") `
             -PromptPath $resolvedFiles[$i] `
@@ -584,7 +675,11 @@ if ($DryRun) {
             -Effort $ReasoningEffort `
             -TimeoutSeconds $TimeoutSec `
             -RawStream $RawStream `
-            -OutputRoot $OutputRoot
+            -OutputRoot $OutputRoot `
+            -TaskKey $routeTaskKey `
+            -MaxConsecutiveFailures $MaxConsecutiveFailures `
+            -ResetCircuit $ResetCircuit `
+            -DisableCircuitBreaker $DisableCircuitBreaker
 
         $previewArgs = @("powershell.exe") + $dispatchArgs
         $previewText = ($previewArgs | ForEach-Object { Format-CommandArg -Value ([string]$_) }) -join " "
@@ -689,6 +784,8 @@ while (($nextIndex -lt $fileCount) -or ($running.Count -gt 0)) {
             $slotWorkDir = $slotWorktree
         }
 
+        $routeTaskKey = Get-RouteTaskKey -BaseTaskKey $TaskKey -RouteIndex $i -RouteCount $fileCount
+
         $dispatchArgs = Get-DispatchArgumentList `
             -DispatchScript $dispatchPath `
             -PromptPath $currentFile `
@@ -701,7 +798,11 @@ while (($nextIndex -lt $fileCount) -or ($running.Count -gt 0)) {
             -Effort $ReasoningEffort `
             -TimeoutSeconds $TimeoutSec `
             -RawStream $RawStream `
-            -OutputRoot $OutputRoot
+            -OutputRoot $OutputRoot `
+            -TaskKey $routeTaskKey `
+            -MaxConsecutiveFailures $MaxConsecutiveFailures `
+            -ResetCircuit $ResetCircuit `
+            -DisableCircuitBreaker $DisableCircuitBreaker
 
         $argumentString = ($dispatchArgs | ForEach-Object { Format-ProcessArg -Value ([string]$_) }) -join " "
 
@@ -712,8 +813,8 @@ while (($nextIndex -lt $fileCount) -or ($running.Count -gt 0)) {
         $startInfo.RedirectStandardOutput = $true
         $startInfo.RedirectStandardError = $true
         $startInfo.CreateNoWindow = $true
-        $startInfo.StandardOutputEncoding = [System.Text.Encoding]::Default
-        $startInfo.StandardErrorEncoding = [System.Text.Encoding]::Default
+        $startInfo.StandardOutputEncoding = $utf8NoBom
+        $startInfo.StandardErrorEncoding = $utf8NoBom
 
         if ([System.IO.Directory]::Exists($slotWorkDir)) {
             $startInfo.WorkingDirectory = $slotWorkDir
@@ -723,23 +824,31 @@ while (($nextIndex -lt $fileCount) -or ($running.Count -gt 0)) {
         $process.StartInfo = $startInfo
         $routeTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
+        $stdoutBuffer = New-Object System.IO.MemoryStream
+        $stderrBuffer = New-Object System.IO.MemoryStream
+
         try {
             [void]$process.Start()
-            # 启动即挂异步读取，避免管道缓冲区写满造成子进程阻塞。
-            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-            $stderrTask = $process.StandardError.ReadToEndAsync()
+            # 启动即挂异步原始字节读取，避免管道缓冲区写满造成子进程阻塞；
+            # 读原始字节再统一解码，避免按系统默认代码页（GB2312）解码 UTF-8 输出导致中文乱码。
+            $stdoutTask = $process.StandardOutput.BaseStream.CopyToAsync($stdoutBuffer)
+            $stderrTask = $process.StandardError.BaseStream.CopyToAsync($stderrBuffer)
             $running.Add([pscustomobject]@{
-                Index      = $i
-                PromptFile = $currentFile
-                Title      = $title
-                Process    = $process
-                Timer      = $routeTimer
-                StdoutTask = $stdoutTask
-                StderrTask = $stderrTask
-                Worktree   = $slotWorktree
+                Index        = $i
+                PromptFile   = $currentFile
+                Title        = $title
+                Process      = $process
+                Timer        = $routeTimer
+                StdoutTask   = $stdoutTask
+                StderrTask   = $stderrTask
+                StdoutBuffer = $stdoutBuffer
+                StderrBuffer = $stderrBuffer
+                Worktree     = $slotWorktree
             })
         } catch {
             $routeTimer.Stop()
+            $stdoutBuffer.Dispose()
+            $stderrBuffer.Dispose()
             $process.Dispose()
             $results.Add([pscustomobject]@{
                 Index        = $i
@@ -773,15 +882,32 @@ while (($nextIndex -lt $fileCount) -or ($running.Count -gt 0)) {
 
         $stdout = ""
         $stderr = ""
+        # 等待字节拷贝任务收尾（进程已退出，管道 EOF 随即到达），再按 UTF-8/ANSI 解码。
         try {
-            $stdout = $slot.StdoutTask.Result
+            [void]$slot.StdoutTask.Wait(10000)
+        } catch {
+        }
+        try {
+            [void]$slot.StderrTask.Wait(10000)
+        } catch {
+        }
+        try {
+            $stdout = ConvertFrom-OutputBytes -Bytes $slot.StdoutBuffer.ToArray()
         } catch {
             $stdout = ""
         }
         try {
-            $stderr = $slot.StderrTask.Result
+            $stderr = ConvertFrom-OutputBytes -Bytes $slot.StderrBuffer.ToArray()
         } catch {
             $stderr = ""
+        }
+        try {
+            $slot.StdoutBuffer.Dispose()
+        } catch {
+        }
+        try {
+            $slot.StderrBuffer.Dispose()
+        } catch {
         }
 
         $slot.Timer.Stop()

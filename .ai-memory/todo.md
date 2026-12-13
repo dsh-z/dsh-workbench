@@ -19,11 +19,12 @@
 - [x] 8 `output/` 归档落地：`output/runs/<yyyyMMdd>/<HHmmss>-<slug>/` 存 `raw.log` / `receipt.md` / `brief.md`，`.gitignore` 排除运行产物。
 - [x] 9 二线升级留痕：账本记录 `escalated`，`summarize-runs.ps1` 单列升级留痕。
 - [x] 10 本轮 P0/P1/P2 收官：回执蒸馏、骨架地图与上下文包、两阶段验收、并发池与汇总全部落地，回归 `17/17 passed`。
+- [x] 11 复检优化清单清零：P1（`reason.kind`/只读否定防绕过/git stderr 容错/批量 UTF-8 解码/`DSH_WATCH_SCRIPT`）与 P2（章节顺序唯一性/`input/` 排除/熔断参数透传/实读回验/Case 18 回归）全部落地，跨模型复核放行，回归 `18/18 passed`。
 
 ## 待办（后续演进）
 - [ ] 在 Antigravity 左侧 Projects 中打开本目录，开始独立对话管理。
 
 ## 接续锚点
-- 最近提交：`feat: 落地 P0-P2 省额提效与门禁闭环（17/17 回归全绿）`。
-- 重开对话先跑：`tests\verify-workflow.ps1`，末行应为 `[SUMMARY] 17/17 passed`。
+- 最近提交：`fix: 清零复检 P1/P2 优化清单并补齐 18 项回归门禁`。
+- 重开对话先跑：`tests\verify-workflow.ps1`，末行应为 `[SUMMARY] 18/18 passed`。
 - 下一步候选：把看板实派结果补进 `output/runs/` 归档并在 README 增加真实演练记录；任何回归失败先修脚本再看板。

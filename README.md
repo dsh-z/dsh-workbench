@@ -20,7 +20,7 @@
 ├── docs/command-workflow.md    # 指挥流程规范
 ├── templates/                  # task / scout 四段式任务书模板
 ├── scripts/                    # 校验、生成、派发、验收、汇总脚本（8 个入口）
-├── tests/verify-workflow.ps1   # 17 项回归校验
+├── tests/verify-workflow.ps1   # 18 项回归校验
 ├── input/briefs/               # 待派发任务书
 └── output/                     # 运行资产（不入库）：runs / cmd-logs / reviews / repomap.md
 ```
@@ -38,6 +38,20 @@
 | `scripts/verify-delivery.ps1` | 两阶段验收：白名单 / BOM / 语法 / 锚点硬校验，`-DispatchReview` 生成跨模型复核任务书 |
 | `scripts/summarize-runs.ps1` | 账本汇总：阶段总览、二线升级留痕、耗时与 Token 统计、`/compact` 建议 |
 
+## dispatch-dsh.ps1 关键参数
+
+- `-SkipValidate`：跳过同目录 `validate-brief.ps1` 的任务书校验直接派发；仅在任务书已人工确认时使用，预览中会显示 `Validate : 已跳过（-SkipValidate）`。
+- `-DisableCircuitBreaker`：本次派发跳过「同一任务键连续失败」熔断门禁（不写重置记录）；需要清空历史计数用 `-ResetCircuit`。
+- `-WatchScript` / 环境变量 `DSH_WATCH_SCRIPT`：看板监听脚本路径，优先级为 `-WatchScript` > `DSH_WATCH_SCRIPT` > 内置默认路径。
+- **exit 2**：派发前的环境/配置类中止（路径解析失败、找不到校验脚本或看板监听脚本、归档目录解析失败等），用于与「任务书校验失败」的透传退出码区分。
+
+## verify-delivery.ps1 关键参数
+
+- `-ChangedFiles`：本次变更清单，阶段一据此核对白名单越界，并逐一校验 `.ps1` 的 UTF-8 BOM 与 PS 5.1 语法。
+- `-RequireChanged`：变更清单为空即判失败，防止「没有任何改动也算通过」。
+- `-ReviewModel`：`-DispatchReview` 生成的跨模型复核任务书所用模型（默认 `workbuddy/deepseek-v4-pro`）。
+- `-DispatchReview` / `-ExecuteReview`：仅生成复核任务书预览 / 真实执行复核并透传派发退出码。
+
 ## 与 dsh-flight-recorder 看板联动
 
 - **项目锚点**：仓库根目录的 `.dsh-project` 文件（首行 `反重力指挥dsh`，UTF-8 无 BOM）是看板的归属识别标记。
@@ -52,7 +66,7 @@
 ## 验证
 
 ```powershell
-# 全量回归：期望末行 [SUMMARY] 17/17 passed，exit 0
+# 全量回归：期望末行 [SUMMARY] 18/18 passed，exit 0
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
 ```
 

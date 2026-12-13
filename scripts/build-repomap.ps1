@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 # 固定忽略目录
 $script:IgnoreDirs = @(
     '.git', 'node_modules', 'output', 'bin', 'obj',
-    'dist', 'build', '.ai-memory', '__pycache__', '.venv'
+    'input', 'dist', 'build', '.ai-memory', '__pycache__', '.venv'
 )
 
 # 需要抽取符号的扩展名
@@ -62,6 +62,22 @@ function Add-TargetFiles {
 }
 
 # ---------- 主流程 ----------
+if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+    Write-Output '[FAIL] 参数 -WorkDir 不能为空，请传入有效的项目目录。'
+    exit 1
+}
+
+$workDirExists = $false
+try {
+    $workDirExists = [System.IO.Directory]::Exists($WorkDir)
+} catch {
+    $workDirExists = $false
+}
+if (-not $workDirExists) {
+    Write-Output ('[FAIL] 工作目录不存在或不是有效目录: ' + $WorkDir + '，请检查 -WorkDir 后重试。')
+    exit 1
+}
+
 $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 
 if ($OutFile -eq '') {

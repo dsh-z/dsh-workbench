@@ -32,7 +32,8 @@ param(
     [ValidateRange(1, 2147483647)]
     [int]$TimeoutSec = 300,
 
-    [string]$WatchScript = 'd:\Workspaces\03-桌面与效率工具\tools\dsh-flight-recorder\run-dsh-watch.ps1',
+    # 看板监听脚本；为空时先取环境变量 DSH_WATCH_SCRIPT，仍为空回退内置默认路径。
+    [string]$WatchScript = "",
 
     [switch]$SkipValidate,
 
@@ -445,6 +446,14 @@ function Add-DispatchLedgerRecord {
     }
 }
 
+# ---- 0. 看板监听脚本解析：显式参数 > 环境变量 DSH_WATCH_SCRIPT > 内置默认路径 ----
+if ([string]::IsNullOrWhiteSpace($WatchScript)) {
+    $WatchScript = [string]$env:DSH_WATCH_SCRIPT
+}
+if ([string]::IsNullOrWhiteSpace($WatchScript)) {
+    $WatchScript = 'd:\Workspaces\03-桌面与效率工具\tools\dsh-flight-recorder\run-dsh-watch.ps1'
+}
+
 try {
     $promptPath = Resolve-FullPath -Path $PromptFile
     $workPath = Resolve-FullPath -Path $WorkDir
@@ -668,6 +677,7 @@ if ($DisableCircuitBreaker) {
 # ---- 6. 实际派发：先确认看板脚本存在，再调用并透传退出码 ----
 if (-not [System.IO.File]::Exists($watchPath)) {
     Write-Output ("[FAIL] 看板监听脚本不存在: " + $watchPath)
+    Write-Output '  请用 -WatchScript <路径> 显式指定，或设置环境变量 DSH_WATCH_SCRIPT 指向 run-dsh-watch.ps1。'
     exit 2
 }
 
@@ -820,7 +830,17 @@ if ($RawStream) {
             }
             $reasonProperty = $event.PSObject.Properties['reason']
             if (($null -ne $reasonProperty) -and ($null -ne $reasonProperty.Value)) {
-                $finalReason = [string]$reasonProperty.Value
+                # reason 可能是纯字符串，也可能是 @{kind='completed'} 这类对象：优先取 kind 属性。
+                $reasonValue = $reasonProperty.Value
+                $kindProperty = $null
+                if ($null -ne $reasonValue.PSObject) {
+                    $kindProperty = $reasonValue.PSObject.Properties['kind']
+                }
+                if (($null -ne $kindProperty) -and ($null -ne $kindProperty.Value)) {
+                    $finalReason = [string]$kindProperty.Value
+                } else {
+                    $finalReason = [string]$reasonValue
+                }
             }
         }
 
