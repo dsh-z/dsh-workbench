@@ -1,0 +1,15 @@
+#!/bin/sh
+# 反重力指挥 DSH · 提交前工作流与 BOM 防呆校验
+# 本文件必须保存为 UTF-8 无 BOM、LF 换行；CRLF 会让 Git for Windows 的 sh 报错。
+
+echo "[pre-commit] 正在运行工作流与 BOM 防呆校验..."
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/verify-workflow.ps1
+status=$?
+
+if [ "$status" -ne 0 ]; then
+    echo "[pre-commit] 校验失败，已中止提交。"
+    exit 1
+fi
+
+exit 0

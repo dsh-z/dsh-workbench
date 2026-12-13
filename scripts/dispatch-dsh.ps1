@@ -109,6 +109,48 @@ function Format-CommandArg {
     return $Value
 }
 
+# 基于基础参数序列生成「升级重跑」参数（替换指定开关的取值，保持其余参数顺序不变）。
+function Get-RerunArgs {
+    param(
+        [string[]]$BaseArgs,
+        [string]$Model,
+        [string]$ReasoningEffort,
+        [string]$TimeoutSec
+    )
+
+    $overrides = @{
+        '-Model'           = $Model
+        '-ReasoningEffort' = $ReasoningEffort
+        '-TimeoutSec'      = $TimeoutSec
+    }
+
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    $index = 0
+
+    while ($index -lt $BaseArgs.Count) {
+        $arg = [string]$BaseArgs[$index]
+        $result.Add($arg)
+
+        if ($overrides.ContainsKey($arg) -and (($index + 1) -lt $BaseArgs.Count)) {
+            $result.Add([string]$overrides[$arg])
+            $index = $index + 2
+            continue
+        }
+
+        $index = $index + 1
+    }
+
+    return @($result)
+}
+
+# 把参数序列格式化为可直接复制的命令行。
+function Format-CommandLine {
+    param([string[]]$CommandArgs)
+
+    $segments = @($CommandArgs | ForEach-Object { Format-CommandArg -Value ([string]$_) })
+    return ($segments -join " ")
+}
+
 try {
     $promptPath = Resolve-FullPath -Path $PromptFile
     $workPath = Resolve-FullPath -Path $WorkDir
@@ -204,10 +246,37 @@ Write-Output ("[INFO] 派发看板任务: " + $Title)
 Write-Output ("[INFO] Project=" + $projectName + " Mode=" + $Mode + " Provider=" + $Provider + " Model=" + $Model + " ReasoningEffort=" + $ReasoningEffort + " TimeoutSec=" + $TimeoutSec)
 
 & powershell.exe @watchArgs
-$watchExit = $LASTEXITCODE
-if ($null -eq $watchExit) {
-    $watchExit = 0
+$exitCode = $LASTEXITCODE
+if ($null -eq $exitCode) {
+    $exitCode = 0
 }
 
-Write-Output ("[INFO] run-dsh-watch.ps1 退出码: " + $watchExit)
-exit $watchExit
+Write-Output ("[INFO] run-dsh-watch.ps1 退出码: " + $exitCode)
+
+# ---- 6. 非零退出码中文诊断：解释原因并给出可复制的升级重跑提示（退出码原样透传）----
+if ($exitCode -ne 0) {
+    $upgradeArgs = Get-RerunArgs -BaseArgs $previewArgs -Model "workbuddy/deepseek-v4-pro" -ReasoningEffort "low" -TimeoutSec "600"
+    $upgradePreview = Format-CommandLine -CommandArgs $upgradeArgs
+
+    switch ($exitCode) {
+        53 {
+            Write-Output "[DIAG] Magpie 本地网关 (127.0.0.1:3425) 未启动、不可达或模型未列出，请先检查网关状态。"
+        }
+        125 {
+            Write-Output "[DIAG] 触发 DSH 思考超时熔断 (exit 125)。建议将任务拆小，或升级二线模型重跑："
+            Write-Output ("  " + $upgradePreview)
+        }
+        124 {
+            Write-Output "[DIAG] 触发 DSH 静默超时 (exit 124)。建议检查任务是否存在交互阻塞或扩大超时，升级重跑参考："
+            Write-Output ("  " + $upgradePreview)
+        }
+        127 {
+            Write-Output "[DIAG] 未找到底层 run-dsh-agent.ps1 脚本，请检查插件安装路径。"
+        }
+        default {
+            Write-Output ("[DIAG] 任务执行异常退出 (exit " + $exitCode + ")，请在看板日志中排查具体原因。")
+        }
+    }
+}
+
+exit $exitCode
