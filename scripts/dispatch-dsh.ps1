@@ -56,7 +56,13 @@ param(
     [switch]$ResetCircuit,
 
     # 本次派发跳过熔断门禁（不写重置记录）。
-    [switch]$DisableCircuitBreaker
+    [switch]$DisableCircuitBreaker,
+
+    # 派发前跳过网关面板锁定模型校验（离线环境与桩测试用）。
+    [switch]$SkipModelCheck,
+
+    # 网关面板模型清单地址；默认取本机 Magpie 看板网关。
+    [string]$ModelCheckUrl = "http://127.0.0.1:3425/v1/models"
 )
 
 $ErrorActionPreference = "Stop"
@@ -690,6 +696,46 @@ if (-not [System.IO.File]::Exists($watchPath)) {
     exit 2
 }
 
+# ---- 6.1 派发前网关面板锁定模型校验：面板可达且清单非空时，-Model 必须在清单内 ----
+if (-not $SkipModelCheck) {
+    $panelModelIds = @()
+
+    try {
+        $panelResponse = Invoke-RestMethod -Uri $ModelCheckUrl -TimeoutSec 2 -ErrorAction Stop
+        if ($null -ne $panelResponse) {
+            foreach ($panelItem in @($panelResponse.data)) {
+                if ($null -eq $panelItem) {
+                    continue
+                }
+
+                $panelIdProperty = $panelItem.PSObject.Properties['id']
+                if ($null -eq $panelIdProperty) {
+                    continue
+                }
+
+                $panelId = [string]$panelIdProperty.Value
+                if (-not [string]::IsNullOrWhiteSpace($panelId)) {
+                    $panelModelIds = $panelModelIds + $panelId
+                }
+            }
+        }
+    } catch {
+        # 网关不可达：降级放行，避免离线测试与本地无网关场景被阻断。
+        $panelModelIds = @()
+        Write-Output ("[WARN] 网关模型面板不可达，跳过锁定模型校验: " + $_.Exception.Message)
+    }
+
+    if ($panelModelIds.Count -gt 0) {
+        if ($panelModelIds -notcontains $Model) {
+            Write-Output ("[FAIL] 模型不在面板锁定列表内: " + $Model)
+            Write-Output ("  当前可用模型: " + ($panelModelIds -join ', '))
+            exit 53
+        }
+
+        Write-Output ("[INFO] 面板锁定模型校验通过: " + $Model)
+    }
+}
+
 Write-Output ("[INFO] 派发看板任务: " + $Title)
 Write-Output ("[INFO] Project=" + $projectName + " Mode=" + $Mode + " Provider=" + $Provider + " Model=" + $Model + " ReasoningEffort=" + $ReasoningEffort + " TimeoutSec=" + $TimeoutSec)
 
@@ -963,7 +1009,7 @@ try {
 
 # ---- 8. 非零退出码中文诊断：解释原因并给出可复制的升级重跑提示（退出码原样透传）----
 if ($exitCode -ne 0) {
-    $upgradeArgs = Get-RerunArgs -BaseArgs $previewArgs -Model "workbuddy/deepseek-v4-pro" -ReasoningEffort "low" -TimeoutSec "600"
+    $upgradeArgs = Get-RerunArgs -BaseArgs $previewArgs -Model "codex/gpt-6-luna" -ReasoningEffort "low" -TimeoutSec "600"
     $upgradePreview = Format-CommandLine -CommandArgs $upgradeArgs
 
     switch ($exitCode) {

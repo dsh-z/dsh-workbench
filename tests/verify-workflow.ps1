@@ -2,7 +2,7 @@
 # 反重力指挥 DSH 规范工作台 · 自动化校验（Windows PowerShell 5.1 兼容）
 # 本文件必须保存为 UTF-8 with BOM，否则 PS 5.1 会把中文注释解析成乱码并报语法错误。
 #
-# 覆盖 18 项断言：
+# 覆盖 19 项断言：
 #   Case 1  scripts/*.ps1 与 tests/*.ps1 均为 UTF-8 BOM 且可被 PS 5.1 解析器解析；
 #           templates/*.md、docs/*.md、README.md、.dsh-project 为 UTF-8 无 BOM；
 #           .githooks/pre-commit 为 LF 换行且无 BOM
@@ -23,6 +23,7 @@
 #   Case 16 verify-delivery.ps1 两阶段交付验收与 run-compact-cmd.ps1 命令降噪封装
 #   Case 17 dispatch-batch.ps1 批量 -UseWorktree -DryRun 预览与 summarize-runs.ps1 账本汇总
 #   Case 18 新增门禁回归：只读写操作拦截 / 合法 a..b.md 放行 / 章节倒序拦截 / 空 -WorkDir 兜底
+#   Case 19 派发前网关面板锁定模型校验（本地 HttpListener 模拟 /v1/models，未锁定模型 exit 53 / 已锁定放行 / 网关不可达降级）
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
@@ -33,7 +34,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-$script:CaseTotal = 18
+$script:CaseTotal = 19
 $script:CasePassed = 0
 $script:CaseFailed = 0
 
@@ -628,7 +629,7 @@ Get-ChildItem tests -File
         '-File', $dispatchPath,
         '-PromptFile', $tempBrief,
         '-Title', '测试预览二线',
-        '-Model', 'workbuddy/deepseek-v4-pro',
+        '-Model', 'codex/gpt-6-luna',
         '-ReasoningEffort', 'low',
         '-TaskKey', 'smoke-key',
         '-DryRun'
@@ -1212,7 +1213,8 @@ exit __EXIT_CODE__
             '-PromptFile', $tempBrief,
             '-Title', '诊断桩53',
             '-WatchScript', $stub53,
-            '-OutputRoot', $tmpOut
+            '-OutputRoot', $tmpOut,
+            '-SkipModelCheck'
         )
         $result53 = Invoke-PowerShellChild -ArgumentList $args53
 
@@ -1238,7 +1240,8 @@ exit __EXIT_CODE__
             '-PromptFile', $tempBrief,
             '-Title', '诊断桩125',
             '-WatchScript', $stub125,
-            '-OutputRoot', $tmpOut
+            '-OutputRoot', $tmpOut,
+            '-SkipModelCheck'
         )
         $result125 = Invoke-PowerShellChild -ArgumentList $args125
 
@@ -1257,11 +1260,11 @@ exit __EXIT_CODE__
             Write-Detail '[FAIL] 输出未包含 125 思考超时熔断提示'
         }
 
-        $hasUpgradeArgs = ((Test-TextContains -Text $result125.Output -Expected 'workbuddy/deepseek-v4-pro') -and
+        $hasUpgradeArgs = ((Test-TextContains -Text $result125.Output -Expected 'codex/gpt-6-luna') -and
             (Test-TextContains -Text $result125.Output -Expected '-ReasoningEffort low') -and
             (Test-TextContains -Text $result125.Output -Expected '-TimeoutSec 600'))
         if ($hasUpgradeArgs) {
-            Write-Detail '[PASS] 输出包含升级重跑命令（-Model workbuddy/deepseek-v4-pro -ReasoningEffort low -TimeoutSec 600）'
+            Write-Detail '[PASS] 输出包含升级重跑命令（-Model codex/gpt-6-luna -ReasoningEffort low -TimeoutSec 600）'
         } else {
             $allOk = $false
             Write-Detail '[FAIL] 输出未包含完整的升级重跑命令参数'
@@ -1372,7 +1375,8 @@ exit 0
             '-PromptFile', $tempBrief,
             '-Title', 'case12-distill',
             '-WatchScript', $stub,
-            '-OutputRoot', $tmpOut
+            '-OutputRoot', $tmpOut,
+            '-SkipModelCheck'
         )
         $result = Invoke-PowerShellChild -ArgumentList $childArgs
 
@@ -1838,7 +1842,8 @@ exit 0
             '-Title', 'case15-fail',
             '-WatchScript', $stubFail,
             '-OutputRoot', $tmpOut,
-            '-TaskKey', 'case15-key'
+            '-TaskKey', 'case15-key',
+            '-SkipModelCheck'
         )
 
         $r1 = Invoke-PowerShellChild -ArgumentList $failArgs
@@ -1908,7 +1913,8 @@ exit 0
             '-WatchScript', $stubOk,
             '-OutputRoot', $tmpOut,
             '-TaskKey', 'case15-key',
-            '-ResetCircuit'
+            '-ResetCircuit',
+            '-SkipModelCheck'
         )
         $r4 = Invoke-PowerShellChild -ArgumentList $resetArgs
         if ($r4.ExitCode -eq 0) {
@@ -2229,7 +2235,7 @@ Get-ChildItem tests -File
             project = 'p'
             mode = 'workspace-write'
             provider = 'magpie'
-            model = 'workbuddy/deepseek-v4-pro'
+            model = 'codex/gpt-6-luna'
             reasoningEffort = 'low'
             timeoutSec = 600
             exitCode = 1
@@ -2518,6 +2524,311 @@ Get-ChildItem tests -File
     Write-CaseVerdict -Index 18 -Title $title -Ok $ok
 }
 
+# ---------------------------------------------------------------- Case 19
+
+function Test-Case19 {
+    $title = '派发前网关面板锁定模型校验（本地 HttpListener 模拟 /v1/models）'
+    Write-CaseHeader -Index 19 -Title $title
+
+    $dispatchPath = Join-Path $repoRoot 'scripts\dispatch-dsh.ps1'
+    if (-not [System.IO.File]::Exists($dispatchPath)) {
+        Write-Detail ('[FAIL] 派发脚本不存在: ' + $dispatchPath)
+        Write-CaseVerdict -Index 19 -Title $title -Ok $false
+        return
+    }
+
+    $briefContent = @'
+# 任务目标
+
+验证派发前网关面板锁定模型校验会拦截未锁定模型、放行已锁定模型，并在网关不可达时降级放行。
+
+# 允许改动文件白名单
+
+无改动（只读侦察）。
+
+# 禁止触碰边界
+
+- 严禁修改 `README.md` 与 `docs/`。
+- 严禁创建、删除或重命名任何文件。
+
+# 指定验收命令
+
+Get-ChildItem tests -File
+'@
+
+    # 本地临时 HttpListener：模拟 Magpie 面板 /v1/models 返回两条模型。
+    $mockServerContent = @'
+param(
+    [int]$Port,
+    [string]$ReadyFile
+)
+
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add('http://127.0.0.1:' + $Port + '/')
+
+try {
+    $listener.Start()
+} catch {
+    exit 3
+}
+
+$body = '{"object":"list","data":[{"id":"workbuddy/deepseek-v4.1-flash"},{"id":"codex/gpt-6-luna"}]}'
+$payload = [System.Text.Encoding]::UTF8.GetBytes($body)
+[System.IO.File]::WriteAllText($ReadyFile, 'ready')
+
+$deadline = (Get-Date).AddSeconds(30)
+$async = $null
+while ((Get-Date) -lt $deadline) {
+    if ($null -eq $async) {
+        $async = $listener.BeginGetContext($null, $null)
+    }
+
+    if (-not $async.AsyncWaitHandle.WaitOne(200)) {
+        continue
+    }
+
+    $context = $listener.EndGetContext($async)
+    $async = $null
+
+    try {
+        $response = $context.Response
+        $response.StatusCode = 200
+        $response.ContentType = 'application/json; charset=utf-8'
+        $response.ContentLength64 = $payload.Length
+        $response.OutputStream.Write($payload, 0, $payload.Length)
+        $response.OutputStream.Close()
+        $response.Close()
+    } catch {
+        # 客户端提前断开时忽略，继续服务下一次请求。
+    }
+}
+
+$listener.Stop()
+'@
+
+    # 桩看板脚本：被调用即落盘标记，用于证明拦截后未真正派发。
+    $stubTemplate = @'
+[CmdletBinding()]
+param(
+    [string]$PromptFile,
+    [string]$Title,
+    [string]$WorkDir,
+    [string]$Mode,
+    [string]$Project,
+    [string]$Provider,
+    [string]$Model,
+    [string]$ReasoningEffort,
+    [string]$TimeoutSec,
+    [switch]$Escalated,
+    [string]$TaskKey = '',
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$ExtraArgs
+)
+
+[System.IO.File]::WriteAllText('__MARKER__', 'invoked')
+exit 0
+'@
+
+    $tempBrief = $null
+    $tmpOut = Join-Path $env:TEMP ('dsh-model-check-out-' + [guid]::NewGuid().ToString('N'))
+    $mockServerPath = Join-Path $env:TEMP ('dsh-models-mock-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $stubPath = Join-Path $env:TEMP ('dsh-model-check-stub-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $readyFile = Join-Path $env:TEMP ('dsh-models-ready-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $markerFile = Join-Path $env:TEMP ('dsh-models-invoked-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $server = $null
+    $blocked = $null
+    $listenerReady = $false
+    $ok = $false
+
+    try {
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText($mockServerPath, $mockServerContent, $utf8Bom)
+        [System.IO.File]::WriteAllText($stubPath, $stubTemplate.Replace('__MARKER__', $markerFile), $utf8Bom)
+        $tempBrief = New-TempBriefFile -Content $briefContent -Prefix 'dsh-brief-case19'
+
+        # 取空闲端口后启动模拟面板，就绪标记落盘即视为可测；最多重试 3 次。
+        $port = 0
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+            $probe.Start()
+            $port = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+            $probe.Stop()
+
+            if ([System.IO.File]::Exists($readyFile)) {
+                [System.IO.File]::Delete($readyFile)
+            }
+
+            $server = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                '-File', $mockServerPath,
+                '-Port', [string]$port,
+                '-ReadyFile', $readyFile
+            ) -PassThru -WindowStyle Hidden
+
+            for ($i = 0; $i -lt 40; $i++) {
+                if ([System.IO.File]::Exists($readyFile)) { break }
+                Start-Sleep -Milliseconds 250
+            }
+
+            if ([System.IO.File]::Exists($readyFile)) {
+                $listenerReady = $true
+                break
+            }
+
+            if (($null -ne $server) -and (-not $server.HasExited)) {
+                try { $server.Kill() } catch { }
+            }
+            $server = $null
+        }
+
+        if (-not $listenerReady) {
+            Write-Detail '[FAIL] 本地模拟 /v1/models 的 HttpListener 启动失败（3 次重试均未就绪）'
+            $ok = $false
+            Write-CaseVerdict -Index 19 -Title $title -Ok $false
+            return
+        }
+
+        $allOk = $true
+        $modelCheckUrl = 'http://127.0.0.1:' + $port + '/v1/models'
+        Write-Detail ('[INFO] 模拟面板地址: ' + $modelCheckUrl)
+
+        # 1) 未锁定模型：派发前必须拦截并返回 exit 53，且桩脚本不得被执行。
+        if ([System.IO.File]::Exists($markerFile)) {
+            [System.IO.File]::Delete($markerFile)
+        }
+
+        $blockedArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case19-blocked',
+            '-Model', 'workbuddy/deepseek-v4-pro',
+            '-ModelCheckUrl', $modelCheckUrl,
+            '-WatchScript', $stubPath,
+            '-OutputRoot', $tmpOut
+        )
+        $blocked = Invoke-PowerShellChild -ArgumentList $blockedArgs
+
+        if ($blocked.ExitCode -eq 53) {
+            Write-Detail '[PASS] 未锁定模型 workbuddy/deepseek-v4-pro 被拦截（exit 53）'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 未锁定模型退出码 = ' + $blocked.ExitCode + '（预期 53）')
+        }
+
+        if (Test-TextContains -Text $blocked.Output -Expected '[FAIL] 模型不在面板锁定列表内: workbuddy/deepseek-v4-pro') {
+            Write-Detail '[PASS] 输出命中「模型不在面板锁定列表内」拦截提示'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未命中模型拦截提示'
+        }
+
+        if ((Test-TextContains -Text $blocked.Output -Expected 'workbuddy/deepseek-v4.1-flash') -and
+            (Test-TextContains -Text $blocked.Output -Expected 'codex/gpt-6-luna')) {
+            Write-Detail '[PASS] 拦截提示包含当前可用模型清单'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 拦截提示未包含可用模型清单'
+        }
+
+        if ([System.IO.File]::Exists($markerFile)) {
+            $allOk = $false
+            Write-Detail '[FAIL] 拦截后桩脚本仍被执行（派发未被阻断）'
+        } else {
+            Write-Detail '[PASS] 拦截后桩脚本未被执行（派发已阻断）'
+        }
+
+        # 2) 已锁定模型：校验通过并正常派发（exit 0）。
+        $allowedArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case19-allowed',
+            '-Model', 'codex/gpt-6-luna',
+            '-ModelCheckUrl', $modelCheckUrl,
+            '-WatchScript', $stubPath,
+            '-OutputRoot', $tmpOut,
+            '-TaskKey', 'case19-allowed'
+        )
+        $allowed = Invoke-PowerShellChild -ArgumentList $allowedArgs
+
+        if ($allowed.ExitCode -eq 0) {
+            Write-Detail '[PASS] 已锁定模型 codex/gpt-6-luna 放行（exit 0）'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 已锁定模型退出码 = ' + $allowed.ExitCode + '（预期 0）')
+        }
+
+        if (Test-TextContains -Text $allowed.Output -Expected '[INFO] 面板锁定模型校验通过') {
+            Write-Detail '[PASS] 输出包含面板锁定模型校验通过提示'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 输出未包含面板锁定模型校验通过提示'
+        }
+
+        # 3) 网关不可达：仅 [WARN] 降级放行，不阻断离线派发。
+        $offlineArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $dispatchPath,
+            '-PromptFile', $tempBrief,
+            '-Title', 'case19-offline',
+            '-Model', 'workbuddy/deepseek-v4-pro',
+            '-ModelCheckUrl', 'http://127.0.0.1:1/v1/models',
+            '-WatchScript', $stubPath,
+            '-OutputRoot', $tmpOut,
+            '-TaskKey', 'case19-offline'
+        )
+        $offline = Invoke-PowerShellChild -ArgumentList $offlineArgs
+
+        if ($offline.ExitCode -eq 0) {
+            Write-Detail '[PASS] 网关不可达时降级放行（exit 0）'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 网关不可达时退出码 = ' + $offline.ExitCode + '（预期 0）')
+        }
+
+        if (Test-TextContains -Text $offline.Output -Expected '[WARN] 网关模型面板不可达') {
+            Write-Detail '[PASS] 网关不可达时输出 [WARN] 降级提示'
+        } else {
+            $allOk = $false
+            Write-Detail '[FAIL] 网关不可达时未输出 [WARN] 降级提示'
+        }
+
+        if (-not $allOk) {
+            foreach ($line in @(($blocked.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [blocked] ' + $line.Trim())
+            }
+            foreach ($line in @(($offline.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [offline] ' + $line.Trim())
+            }
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if (($null -ne $server) -and (-not $server.HasExited)) {
+            try { $server.Kill() } catch { }
+        }
+        Remove-TempBriefFile -Path $tempBrief
+        foreach ($tempFile in @($mockServerPath, $stubPath, $readyFile, $markerFile)) {
+            if ([System.IO.File]::Exists($tempFile)) {
+                try { [System.IO.File]::Delete($tempFile) } catch { }
+            }
+        }
+        if ([System.IO.Directory]::Exists($tmpOut)) {
+            try {
+                [System.IO.Directory]::Delete($tmpOut, $true)
+            } catch {
+                Write-Detail ('[WARN] 临时输出目录清理失败: ' + $_.Exception.Message)
+            }
+        }
+        Write-Detail '[INFO] 临时模拟面板、桩脚本与输出目录已清理'
+    }
+
+    Write-CaseVerdict -Index 19 -Title $title -Ok $ok
+}
+
 # ---------------------------------------------------------------- 主流程
 
 Write-Output '============================================================'
@@ -2546,6 +2857,7 @@ try {
     Test-Case16
     Test-Case17
     Test-Case18
+    Test-Case19
 } catch {
     Write-Output ''
     Write-Output ('[ERROR] 主流程异常: ' + $_.Exception.Message)

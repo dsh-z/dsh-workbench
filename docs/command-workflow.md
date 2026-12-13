@@ -18,7 +18,7 @@
 | 档位 | 触发条件 | Provider | Model | ReasoningEffort | TimeoutSec |
 | --- | --- | --- | --- | --- | --- |
 | 一线主力 | 默认，常规写任务与只读侦察 | `magpie` | `workbuddy/deepseek-v4.1-flash` | `off` | `300` |
-| 二线升级 | 仅 Flash 失败（非任务书歧义），或明确复杂重构 | `magpie` | `workbuddy/deepseek-v4-pro` / `trae-cn/kimi-k2.7-code` | `low` | `600` |
+| 二线升级 | 仅 Flash 失败（非任务书歧义），或明确复杂重构 | `magpie` | `codex/gpt-6-luna` / `api1-feiyuapi/gpt-6.2-sol` / `workbuddy/glm-5.3-flash` | `low` | `600` |
 
 - 任何派发都必须显式传 `-Provider magpie`，不依赖环境默认值。
 - 一线 `ReasoningEffort=off` 是硬约束：该模型 off 下最稳、最快；不要为“想得更深”随意打开。

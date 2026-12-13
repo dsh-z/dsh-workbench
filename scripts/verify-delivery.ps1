@@ -13,7 +13,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-delivery.ps1 `
 #       -PromptFile templates\scout-brief.template.md [-ChangedFiles <路径...>] `
 #       [-RequireChanged] [-DispatchReview [-ExecuteReview]] `
-#       [-ReviewModel workbuddy/deepseek-v4-pro]
+#       [-ReviewModel codex/gpt-6-luna]
 #
 # 退出码：0 全部通过；1 阶段一失败或生成失败；-ExecuteReview 时透传派发退出码。
 
@@ -33,7 +33,7 @@ param(
 
     [switch]$ExecuteReview,
 
-    [string]$ReviewModel = 'workbuddy/deepseek-v4-pro'
+    [string]$ReviewModel = 'codex/gpt-6-luna'
 )
 
 $ErrorActionPreference = 'Stop'

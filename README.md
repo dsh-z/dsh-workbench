@@ -49,8 +49,9 @@
 
 - `-ChangedFiles`：本次变更清单，阶段一据此核对白名单越界，并逐一校验 `.ps1` 的 UTF-8 BOM 与 PS 5.1 语法。
 - `-RequireChanged`：变更清单为空即判失败，防止「没有任何改动也算通过」。
-- `-ReviewModel`：`-DispatchReview` 生成的跨模型复核任务书所用模型（默认 `workbuddy/deepseek-v4-pro`）。
+- `-ReviewModel`：`-DispatchReview` 生成的跨模型复核任务书所用模型（默认 `codex/gpt-6-luna`）。
 - `-DispatchReview` / `-ExecuteReview`：仅生成复核任务书预览 / 真实执行复核并透传派发退出码。
+- 复核派发走 `dispatch-dsh.ps1`：其默认核对本地面板锁定模型列表，模型不在列表内即拦截，改 `-ReviewModel` 时须从锁定列表中选（同级备选 `api1-feiyuapi/gpt-6.2-sol`、`workbuddy/glm-5.3-flash`）；网关不可达时降级为告警放行，离线演练可加 `-SkipModelCheck` 跳过核对。
 
 ## 与 dsh-flight-recorder 看板联动
 
