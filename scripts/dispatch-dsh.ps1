@@ -528,6 +528,15 @@ $watchArgs = @(
     "-ReasoningEffort", $ReasoningEffort,
     "-TimeoutSec", [string]$TimeoutSec
 )
+
+# 透传二线升级标记与任务键：看板脚本据此标注二线升级并复用同一熔断计数。
+if ($escalatedFlag) {
+    $watchArgs += "-Escalated"
+}
+if (-not [string]::IsNullOrWhiteSpace($effectiveTaskKey)) {
+    $watchArgs += @("-TaskKey", $effectiveTaskKey)
+}
+
 $previewArgs = @("powershell.exe") + $watchArgs
 
 # ---- 4. DryRun：只打印配置与命令预览，不调用看板脚本 ----

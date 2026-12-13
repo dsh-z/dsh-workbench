@@ -611,6 +611,7 @@ Get-ChildItem tests -File
 
     $tempBrief = New-TempBriefFile -Content $briefContent -Prefix 'dsh-brief-dispatch'
 
+    # 默认主力模型（flash + off）：预览必须带 -TaskKey，但不得带 -Escalated。
     $childArgs = @(
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
@@ -620,9 +621,24 @@ Get-ChildItem tests -File
         '-DryRun'
     )
 
+    # 二线模型（pro + low + 显式任务键）：预览必须同时带 -Escalated 与 -TaskKey。
+    $escalatedArgs = @(
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', $dispatchPath,
+        '-PromptFile', $tempBrief,
+        '-Title', '测试预览二线',
+        '-Model', 'workbuddy/deepseek-v4-pro',
+        '-ReasoningEffort', 'low',
+        '-TaskKey', 'smoke-key',
+        '-DryRun'
+    )
+
     $result = $null
+    $escalatedResult = $null
     try {
         $result = Invoke-PowerShellChild -ArgumentList $childArgs
+        $escalatedResult = Invoke-PowerShellChild -ArgumentList $escalatedArgs
     } finally {
         Remove-TempBriefFile -Path $tempBrief
     }
@@ -643,7 +659,28 @@ Get-ChildItem tests -File
         Write-Detail ('[FAIL] 输出未包含项目锚点: ' + $expected)
     }
 
-    if (($result.ExitCode -eq 0) -and $hasAnchor) {
+    # DryRun 透传断言 1：默认主力模型预览含 -TaskKey 且不含 -Escalated。
+    $defaultHasTaskKey = Test-TextContains -Text $result.Output -Expected '-TaskKey '
+    $defaultHasEscalated = Test-TextContains -Text $result.Output -Expected '-Escalated'
+
+    if ($defaultHasTaskKey -and (-not $defaultHasEscalated)) {
+        Write-Detail '[PASS] 默认主力模型 -DryRun 预览含 -TaskKey 且不含 -Escalated'
+    } else {
+        Write-Detail ('[FAIL] 默认主力模型 -DryRun 预览透传异常（含 -TaskKey=' + $defaultHasTaskKey + '，含 -Escalated=' + $defaultHasEscalated + '）')
+    }
+
+    # DryRun 透传断言 2：二线模型预览同时含 -Escalated 与 -TaskKey smoke-key。
+    $escalatedHasFlag = Test-TextContains -Text $escalatedResult.Output -Expected '-Escalated'
+    $escalatedHasTaskKey = Test-TextContains -Text $escalatedResult.Output -Expected '-TaskKey smoke-key'
+
+    if (($escalatedResult.ExitCode -eq 0) -and $escalatedHasFlag -and $escalatedHasTaskKey) {
+        Write-Detail '[PASS] 二线模型 -DryRun 预览同时含 -Escalated 与 -TaskKey smoke-key'
+    } else {
+        Write-Detail ('[FAIL] 二线模型 -DryRun 预览透传异常（exit=' + $escalatedResult.ExitCode + '，含 -Escalated=' + $escalatedHasFlag + '，含 -TaskKey smoke-key=' + $escalatedHasTaskKey + '）')
+    }
+
+    if (($result.ExitCode -eq 0) -and $hasAnchor -and $defaultHasTaskKey -and (-not $defaultHasEscalated) -and
+        ($escalatedResult.ExitCode -eq 0) -and $escalatedHasFlag -and $escalatedHasTaskKey) {
         $ok = $true
     }
 
@@ -1140,7 +1177,10 @@ param(
     [string]$Provider,
     [string]$Model,
     [string]$ReasoningEffort,
-    [string]$TimeoutSec
+    [string]$TimeoutSec,
+    [switch]$Escalated,
+    [string]$TaskKey = '',
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$ExtraArgs
 )
 
 Write-Output "[STUB] simulated watch script exit __EXIT_CODE__"
@@ -1300,7 +1340,10 @@ param(
     [string]$Provider,
     [string]$Model,
     [string]$ReasoningEffort,
-    [string]$TimeoutSec
+    [string]$TimeoutSec,
+    [switch]$Escalated,
+    [string]$TaskKey = '',
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$ExtraArgs
 )
 
 $noise = 'NOISE-SHOULD-NOT-APPEAR-' + ('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' * 60)
@@ -1742,7 +1785,10 @@ param(
     [string]$Provider,
     [string]$Model,
     [string]$ReasoningEffort,
-    [string]$TimeoutSec
+    [string]$TimeoutSec,
+    [switch]$Escalated,
+    [string]$TaskKey = '',
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$ExtraArgs
 )
 
 Write-Output "[STUB] simulated failure"
@@ -1760,7 +1806,10 @@ param(
     [string]$Provider,
     [string]$Model,
     [string]$ReasoningEffort,
-    [string]$TimeoutSec
+    [string]$TimeoutSec,
+    [switch]$Escalated,
+    [string]$TaskKey = '',
+    [Parameter(ValueFromRemainingArguments = $true)][object[]]$ExtraArgs
 )
 
 Write-Output "[STUB] simulated success"
