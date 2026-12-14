@@ -8,11 +8,13 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-plugin.ps1 -Clean
 #
 # 安装结果：
-#   <TargetDir>\plugin.json、README.md、rules\AGENTS.md、skills\dsh-workbench\SKILL.md
+#   <TargetDir>\plugin.json、mcp_config.json、README.md、rules\AGENTS.md、skills\dsh-workbench\SKILL.md
+#   <TargetDir>\mcp\server.mjs、<TargetDir>\mcp\app.html
 #   <TargetDir>\skills\dsh-workbench\scripts\*.ps1（不含本安装脚本）
 #   <TargetDir>\skills\dsh-workbench\templates\*.md
 #
-# 安装后校验：plugin.json 可解析且字段合规、.md 无 BOM、.ps1 有 BOM 并通过 PS 5.1 语法解析。
+# 安装后校验：plugin.json 可解析且字段合规、mcp_config.json 含 dsh-workbench 且 MCP App 文件无 BOM、
+# .md 无 BOM、.ps1 有 BOM 并通过 PS 5.1 语法解析；存在 node 时额外执行 node --check。
 
 [CmdletBinding()]
 param(
@@ -164,6 +166,17 @@ if (-not [System.IO.File]::Exists($sourcePluginJson)) {
     Stop-Install ('插件清单不存在: ' + $sourcePluginJson)
 }
 
+$sourceMcpConfig = Join-Path $pluginRoot 'mcp_config.json'
+$sourceMcpDir = Join-Path $pluginRoot 'mcp'
+$sourceMcpServer = Join-Path $sourceMcpDir 'server.mjs'
+$sourceMcpApp = Join-Path $sourceMcpDir 'app.html'
+
+foreach ($requiredSource in @($sourceMcpConfig, $sourceMcpServer, $sourceMcpApp)) {
+    if (-not [System.IO.File]::Exists($requiredSource)) {
+        Stop-Install ('MCP App 源文件不存在: ' + $requiredSource)
+    }
+}
+
 $targetFull = Get-NormalizedPath -Path $TargetDir
 $repoFull = Get-NormalizedPath -Path $repoRoot
 $targetRoot = [System.IO.Path]::GetPathRoot($targetFull)
@@ -196,6 +209,15 @@ $pluginEntries = @(Get-ChildItem -LiteralPath $pluginRoot -Force)
 foreach ($entry in $pluginEntries) {
     Copy-Item -LiteralPath $entry.FullName -Destination $targetFull -Recurse -Force
 }
+
+# 显式同步 MCP App 三件套，避免依赖通用复制对目录结构的隐含假设。
+$mcpDest = Join-Path $targetFull 'mcp'
+[void][System.IO.Directory]::CreateDirectory($mcpDest)
+Copy-Item -LiteralPath $sourceMcpConfig -Destination (Join-Path $targetFull 'mcp_config.json') -Force
+Copy-Item -LiteralPath $sourceMcpServer -Destination (Join-Path $mcpDest 'server.mjs') -Force
+Copy-Item -LiteralPath $sourceMcpApp -Destination (Join-Path $mcpDest 'app.html') -Force
+
+Write-Pass '已复制 mcp_config.json、mcp\server.mjs 与 mcp\app.html。'
 
 $skillRoot = Join-Path $targetFull 'skills'
 $skillRoot = Join-Path $skillRoot 'dsh-workbench'
@@ -272,6 +294,79 @@ if (@($pluginMeta.suggestedPrompts).Count -ne 3) {
 }
 
 Write-Pass 'plugin.json 可解析，字段与 suggestedPrompts 数量合规。'
+
+$installedMcpConfig = Join-Path $targetFull 'mcp_config.json'
+$installedMcpServer = Join-Path $mcpDest 'server.mjs'
+$installedMcpApp = Join-Path $mcpDest 'app.html'
+
+foreach ($installedMcpFile in @($installedMcpConfig, $installedMcpServer, $installedMcpApp)) {
+    if (-not [System.IO.File]::Exists($installedMcpFile)) {
+        Stop-Install ('安装后缺少 MCP App 文件: ' + $installedMcpFile)
+    }
+}
+
+$mcpConfigCheck = Test-FileIsUtf8NoBom -Path $installedMcpConfig
+if (-not $mcpConfigCheck.Ok) {
+    Stop-Install ('mcp_config.json 编码不合规: ' + $mcpConfigCheck.Reason)
+}
+
+$mcpConfigMeta = $null
+try {
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $mcpConfigText = [System.IO.File]::ReadAllText($installedMcpConfig, $strictUtf8)
+    $mcpConfigMeta = $mcpConfigText | ConvertFrom-Json
+} catch {
+    Stop-Install ('mcp_config.json 解析失败: ' + $_.Exception.Message)
+}
+
+if ($null -eq $mcpConfigMeta.mcpServers) {
+    Stop-Install 'mcp_config.json 缺少 mcpServers 字段。'
+}
+
+$mcpServerEntry = $mcpConfigMeta.mcpServers.PSObject.Properties['dsh-workbench']
+if ($null -eq $mcpServerEntry) {
+    Stop-Install 'mcp_config.json 缺少 dsh-workbench 服务配置。'
+}
+
+if ([string]::IsNullOrWhiteSpace([string]$mcpServerEntry.Value.command)) {
+    Stop-Install 'mcp_config.json 的 dsh-workbench 缺少 command 字段。'
+}
+
+foreach ($mcpAsset in @($installedMcpServer, $installedMcpApp)) {
+    $mcpAssetCheck = Test-FileIsUtf8NoBom -Path $mcpAsset
+    if (-not $mcpAssetCheck.Ok) {
+        Stop-Install ('MCP App 资源编码不合规: ' + $mcpAsset + ' (' + $mcpAssetCheck.Reason + ')')
+    }
+}
+
+Write-Pass 'mcp_config.json 可解析且含 dsh-workbench，mcp\server.mjs 与 mcp\app.html 均为 UTF-8 无 BOM。'
+
+$nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -ne $nodeCommand) {
+    $nodeCheckExitCode = 1
+    $nodeCheckLog = Join-Path $env:TEMP ('dsh-node-check-' + [guid]::NewGuid().ToString('N') + '.log')
+    try {
+        $null = & $nodeCommand.Source --check $installedMcpServer 2> $nodeCheckLog
+        $nodeCheckExitCode = $LASTEXITCODE
+    } catch {
+        $nodeCheckExitCode = 1
+        [System.IO.File]::WriteAllText($nodeCheckLog, $_.Exception.Message)
+    }
+
+    $nodeCheckDetail = ''
+    if ([System.IO.File]::Exists($nodeCheckLog)) {
+        $nodeCheckDetail = ([System.IO.File]::ReadAllText($nodeCheckLog)).Trim()
+        Remove-Item -LiteralPath $nodeCheckLog -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($nodeCheckExitCode -ne 0) {
+        Stop-Install ('node --check 校验 mcp\server.mjs 失败（exit ' + $nodeCheckExitCode + '）: ' + $nodeCheckDetail)
+    }
+
+    Write-Pass 'node --check 校验 mcp\server.mjs 通过。'
+} else {
+    Write-Step '未检测到 node 命令，跳过 mcp\server.mjs 语法校验。'
+}
 
 $mdFiles = @(Get-ChildItem -LiteralPath $targetFull -Recurse -Filter '*.md' -File)
 if ($mdFiles.Count -eq 0) {

@@ -24,11 +24,12 @@
 - [x] 13 面板锁定模型对齐：`dispatch-dsh.ps1` 新增派发前 `127.0.0.1:3425/v1/models` 面板锁定校验（不在列表直接 `exit 53`），二线默认模型统一为 `codex/gpt-6-luna`，新增 Case 19，回归 `19/19 passed`。
 - [x] 14 默认通道优化与自动回退：`dispatch-dsh.ps1` 与 `dispatch-batch.ps1` 默认切换为 `auto/deepseek-v4.1-flash`，新增 53/124/125 自动回退至 `ai-feiyuapi/deepseek-v4.1-flash`/`auto/glm-5.3-flash`，文档分流 `workbuddy/hy4flash-free`，新增 Case 20，回归 `20/20 passed`。
 - [x] 15 插件化打包落地：修复跨项目路径引用，构建标准 Antigravity 插件源码（`plugin/`）与 `scripts/install-plugin.ps1`，安装至用户插件目录 `dsh-workbench`，新增 Case 21，回归 `21/21 passed`。
+- [x] 16 侧边栏 MCP App 面板：新增 `plugin/mcp_config.json`、`plugin/mcp/server.mjs`（零依赖 stdio JSON-RPC 2.0）与 `plugin/mcp/app.html`（278 行自包含单页 UI），支持账本汇总、熔断一键解除、骨架地图刷新与任务书生成，纳入安装器与 Case 21 回归（`21/21 passed`）。
 
 ## 待办（后续演进）
 - [ ] 在 Antigravity 左侧 Projects 中打开本目录，开始独立对话管理。
 
 ## 接续锚点
-- 最近提交：`feat: 打包为 Antigravity 插件 dsh-workbench 并支持跨项目开箱即用（21/21 全绿）`。
+- 最近提交：`feat: 为 dsh-workbench 插件新增 MCP App 侧边栏控制面板（21/21 全绿）`。
 - 重开对话先跑：`tests\verify-workflow.ps1`，末行应为 `[SUMMARY] 21/21 passed`。
 - 下一步候选：把看板实派结果补进 `output/runs/` 归档并在 README 增加真实演练记录；任何回归失败先修脚本再看板。

@@ -25,6 +25,10 @@ Windows 下等价于 `$env:USERPROFILE\.gemini\config\plugins\dsh-workbench\skil
 4. **派发执行**：预览用 `dispatch-dsh.ps1 -PromptFile <任务书> -Title <标题> -DryRun`；确认看板监听就绪后去掉 `-DryRun`。多任务用 `dispatch-batch.ps1`，并发窗口 1–8，需要物理隔离时加 `-UseWorktree`。
 5. **验收归档**：运行 `verify-delivery.ps1 -PromptFile <任务书> -ChangedFiles <文件>` 做白名单、编码、语法、锚点硬校验，再按需跨模型复核；用 `summarize-runs.ps1` 汇总账本与 Token。
 
+## 内置侧边栏可视化面板
+
+插件内置 MCP App 面板「DSH 工作台」。可通过 `open_dsh_workbench` 工具打开，也可从侧窗/边栏的「DSH 工作台」入口直接进入。面板复用本技能脚本，可查看项目账本与熔断状态、刷新骨架地图、生成四段式任务书，无需离开当前工作区。相关文件随插件同步安装：`mcp_config.json`、`mcp\server.mjs`、`mcp\app.html`；运行面板需要本机可用的 `node`。
+
 ## 模型分层
 
 | 层级 | 模型 | 适用场景 |

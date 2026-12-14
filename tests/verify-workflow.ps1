@@ -3093,6 +3093,9 @@ function Test-Case21 {
         # 1) 安装产物齐全：插件清单、规则、技能、脚本与模板。
         $requiredArtifacts = @(
             'plugin.json',
+            'mcp_config.json',
+            'mcp\server.mjs',
+            'mcp\app.html',
             'README.md',
             'rules\AGENTS.md',
             'skills\dsh-workbench\SKILL.md',
@@ -3319,7 +3322,146 @@ function Test-Case21 {
             Write-Detail ('[FAIL] .ps1 编码或语法不合规: ' + ($badPs -join '; '))
         }
 
-        # 7) 外部业务目录调用插件内 new-brief.ps1：任务书落到业务目录且能读取插件模板。
+        # 7) MCP App 面板：配置、服务端与页面同步安装且无 BOM；存在 node 时走 stdio JSON-RPC 冒烟。
+        $mcpConfigPath = Join-Path $targetDir 'mcp_config.json'
+        $mcpServerPath = Join-Path $targetDir 'mcp\server.mjs'
+        $mcpAppPath = Join-Path $targetDir 'mcp\app.html'
+        $mcpOk = $true
+
+        foreach ($mcpFile in @($mcpConfigPath, $mcpServerPath, $mcpAppPath)) {
+            if (-not [System.IO.File]::Exists($mcpFile)) {
+                $mcpOk = $false
+                Write-Detail ('[FAIL] 缺少 MCP App 文件: ' + $mcpFile)
+            }
+        }
+
+        if ($mcpOk) {
+            $badMcpEncoding = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($mcpFile in @($mcpConfigPath, $mcpServerPath, $mcpAppPath)) {
+                $mcpCheck = Test-Utf8NoBomFile -Path $mcpFile
+                if (-not $mcpCheck.Ok) {
+                    $badMcpEncoding.Add($mcpFile + ' (' + $mcpCheck.Reason + ')')
+                }
+            }
+
+            if ($badMcpEncoding.Count -eq 0) {
+                Write-Detail '[PASS] mcp_config.json、mcp/server.mjs 与 mcp/app.html 已同步安装且为 UTF-8 无 BOM'
+            } else {
+                $mcpOk = $false
+                Write-Detail ('[FAIL] MCP App 文件编码不合规: ' + ($badMcpEncoding -join '; '))
+            }
+        }
+
+        if ($mcpOk) {
+            try {
+                $mcpConfigText = [System.IO.File]::ReadAllText($mcpConfigPath, [System.Text.Encoding]::UTF8)
+                $mcpConfig = $mcpConfigText | ConvertFrom-Json
+                if (($null -eq $mcpConfig.mcpServers) -or
+                    ($null -eq $mcpConfig.mcpServers.PSObject.Properties['dsh-workbench'])) {
+                    $mcpOk = $false
+                    Write-Detail '[FAIL] mcp_config.json 缺少 dsh-workbench 服务配置'
+                }
+            } catch {
+                $mcpOk = $false
+                Write-Detail ('[FAIL] mcp_config.json 解析失败: ' + $_.Exception.Message)
+            }
+        }
+
+        $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($mcpOk -and ($null -ne $nodeCommand)) {
+            $mcpSmokeOk = $false
+            $mcpSmokeDetail = ''
+            $mcpStderrPath = Join-Path $tempRoot 'mcp-node-stderr.log'
+            try {
+                $initRequest = @{
+                    jsonrpc = '2.0'
+                    id      = 1
+                    method  = 'initialize'
+                    params  = @{
+                        protocolVersion = '2025-06-18'
+                        capabilities    = @{}
+                        clientInfo      = @{ name = 'verify-workflow'; version = '1.0.0' }
+                    }
+                } | ConvertTo-Json -Depth 8 -Compress
+                $readRequest = @{
+                    jsonrpc = '2.0'
+                    id      = 2
+                    method  = 'resources/read'
+                    params  = @{ uri = 'ui://dsh-workbench/app.html' }
+                } | ConvertTo-Json -Depth 8 -Compress
+
+                $nodePath = [string]$nodeCommand.Source
+                # 原生命令写 stderr 时，PS 5.1 在 Stop 策略下会抛 NativeCommandError；临时降级以便读取协议响应。
+                $previousNodeEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $mcpOutput = @(@($initRequest, $readRequest) | & $nodePath $mcpServerPath 2> $mcpStderrPath)
+                    $mcpExitCode = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $previousNodeEap
+                }
+
+                $mcpResponses = @()
+                foreach ($line in $mcpOutput) {
+                    $text = ([string]$line).Trim()
+                    if (($text.Length -gt 0) -and ($text.StartsWith('{'))) {
+                        try {
+                            $mcpResponses += ($text | ConvertFrom-Json)
+                        } catch {
+                            # 非 JSON 行（如诊断信息）忽略。
+                        }
+                    }
+                }
+
+                $initResponse = @($mcpResponses | Where-Object { ($_.jsonrpc -eq '2.0') -and ($_.id -eq 1) }) | Select-Object -First 1
+                $readResponse = @($mcpResponses | Where-Object { ($_.jsonrpc -eq '2.0') -and ($_.id -eq 2) }) | Select-Object -First 1
+
+                $appContent = $null
+                if ($null -ne $readResponse) {
+                    $contents = @($readResponse.result.contents)
+                    if ($contents.Count -gt 0) {
+                        $appContent = $contents[0]
+                    }
+                }
+
+                $mcpSmokeOk = ($null -ne $initResponse) -and
+                    ($null -eq $initResponse.error) -and
+                    ($null -ne $initResponse.result.serverInfo) -and
+                    ($initResponse.result.serverInfo.name -eq 'dsh-workbench') -and
+                    ($null -ne $readResponse) -and
+                    ($null -eq $readResponse.error) -and
+                    ($null -ne $appContent) -and
+                    ($appContent.mimeType -eq 'text/html;profile=mcp-app') -and
+                    (-not [string]::IsNullOrWhiteSpace([string]$appContent.text))
+
+                if (-not $mcpSmokeOk) {
+                    $mcpSmokeDetail = 'exit=' + $mcpExitCode + '，JSON-RPC 响应数=' + @($mcpResponses).Count
+                }
+            } catch {
+                $mcpSmokeDetail = '异常: ' + $_.Exception.Message
+            }
+
+            if ($mcpSmokeOk) {
+                Write-Detail '[PASS] mcp/server.mjs stdio 冒烟通过（initialize + resources/read 返回 text/html;profile=mcp-app）'
+            } else {
+                $mcpOk = $false
+                if ([System.IO.File]::Exists($mcpStderrPath)) {
+                    $stderrText = ([System.IO.File]::ReadAllText($mcpStderrPath)).Trim()
+                    if ($stderrText.Length -gt 0) {
+                        $mcpSmokeDetail = $mcpSmokeDetail + '；stderr: ' + $stderrText
+                    }
+                }
+                Write-Detail ('[FAIL] MCP App stdio 冒烟失败: ' + $mcpSmokeDetail)
+            }
+        } elseif ($mcpOk) {
+            Write-Detail '[INFO] 未检测到 node 命令，跳过 MCP App stdio 冒烟'
+        }
+
+        if (-not $mcpOk) {
+            $allOk = $false
+        }
+
+        # 8) 外部业务目录调用插件内 new-brief.ps1：任务书落到业务目录且能读取插件模板。
         $pluginNewBrief = Join-Path $targetDir 'skills\dsh-workbench\scripts\new-brief.ps1'
         Push-Location -LiteralPath $businessDir
         $pushed = $true
@@ -3378,7 +3520,7 @@ function Test-Case21 {
             }
         }
 
-        # 8) -Clean 移除旧产物后仍能完整重装。
+        # 9) -Clean 移除旧产物后仍能完整重装。
         $stalePath = Join-Path $targetDir 'stale-from-old-install.txt'
         [System.IO.File]::WriteAllText($stalePath, 'stale', $utf8NoBom)
         $cleanArgs = @(
