@@ -897,7 +897,7 @@ $previewParts = @(
     'powershell',
     '-NoProfile',
     '-ExecutionPolicy', 'Bypass',
-    '-File', (Format-CommandArg -Value (Join-Path $WorkDir 'scripts\dispatch-dsh.ps1')),
+    '-File', (Format-CommandArg -Value $dispatchPath),
     '-PromptFile', (Format-CommandArg -Value $reviewRelPath),
     '-Title', (Format-CommandArg -Value $reviewTitle),
     '-WorkDir', (Format-CommandArg -Value $WorkDir),

@@ -613,7 +613,7 @@ if ($circuitWarnings.Count -eq 0) {
     [void]$report.Add('')
     [void]$report.Add('重置指引（先确认已拆小任务或升级模型，再逐项执行）：')
     foreach ($warning in $circuitWarnings) {
-        $command = 'powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dispatch-dsh.ps1 -TaskKey "' + $warning.TaskKey + '" -ResetCircuit'
+        $command = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'dispatch-dsh.ps1') + '" -TaskKey "' + $warning.TaskKey + '" -ResetCircuit'
         [void]$report.Add('- `' + $warning.TaskKey + '`: `' + $command + '`')
     }
 }
@@ -727,7 +727,7 @@ if ($circuitWarnings.Count -eq 0) {
     for ($i = 0; $i -lt $circuitLimit; $i++) {
         $warning = $circuitWarnings[$i]
         [void]$terminal.Add('  - ' + (ConvertTo-ConsoleText $warning.TaskKey 56) + ' 连续失败 ' + $warning.Count + ' 次（最近 exit ' + $warning.LastExit + '）')
-        [void]$terminal.Add('    重置: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dispatch-dsh.ps1 -TaskKey "' + $warning.TaskKey + '" -ResetCircuit')
+        [void]$terminal.Add('    重置: powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'dispatch-dsh.ps1') + '" -TaskKey "' + $warning.TaskKey + '" -ResetCircuit')
     }
     if ($circuitWarnings.Count -gt $circuitLimit) {
         [void]$terminal.Add('  ... 其余 ' + ($circuitWarnings.Count - $circuitLimit) + ' 个任务见报告')

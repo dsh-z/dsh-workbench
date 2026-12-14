@@ -8,7 +8,8 @@
 #
 # 约定：
 #   - 文件名固定为 <yyyyMMdd>-<Name>.md，写入 UTF-8 无 BOM；
-#   - -OutDir 为相对路径时按工作区根目录（本脚本上级目录）解析；
+#   - 模板与提示脚本始终按本脚本上级目录（插件安装根目录）定位，与调用目录无关；
+#   - -OutDir 默认 <当前目录>\input\briefs，相对路径按当前工作目录解析；
 #   - 目标文件已存在时默认 exit 1，需显式传 -Force 才覆盖。
 
 [CmdletBinding()]
@@ -24,8 +25,8 @@ param(
     # 可选：非空时替换模板中「# 任务目标」标题下的第一行占位内容。
     [string]$Goal = "",
 
-    # 相对路径按工作区根目录解析；目录不存在时自动创建。
-    [string]$OutDir = "input\briefs",
+    # 输出目录；默认 <当前目录>\input\briefs，相对路径按当前工作目录解析，目录不存在时自动创建。
+    [string]$OutDir = "",
 
     # 目标文件已存在时覆盖。
     [switch]$Force,
@@ -39,7 +40,7 @@ $ErrorActionPreference = "Stop"
 # ---------------------------------------------------------------- 通用工具
 
 function Get-WorkspaceRoot {
-    # 工作区根目录 = 本脚本所在目录（scripts）的上级目录。
+    # 插件安装根目录 = 本脚本所在目录（scripts）的上级目录；模板与提示脚本始终基于此定位。
     if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
         return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     }
@@ -49,7 +50,7 @@ function Get-WorkspaceRoot {
 
 function Resolve-OutDirPath {
     param(
-        [string]$WorkspaceRoot,
+        [string]$BaseDir,
         [string]$Path
     )
 
@@ -57,7 +58,7 @@ function Resolve-OutDirPath {
         return [System.IO.Path]::GetFullPath($Path)
     }
 
-    return [System.IO.Path]::GetFullPath((Join-Path $WorkspaceRoot $Path))
+    return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $Path))
 }
 
 # 过滤 Windows 文件名非法字符，压缩连续 '-'，去掉首尾空格/点/横线。
@@ -253,6 +254,8 @@ function Write-FailAndExit {
 # ---------------------------------------------------------------- 主流程
 
 $workspaceRoot = Get-WorkspaceRoot
+# 输出目录以调用方当前目录为基准；模板与提示脚本仍按插件安装根目录定位。
+$currentDir = (Get-Location).Path
 $safeName = Get-SafeName -RawName $Name
 
 if ([string]::IsNullOrWhiteSpace($safeName)) {
@@ -273,8 +276,14 @@ if (-not [System.IO.File]::Exists($templatePath)) {
     Write-FailAndExit ('模板不存在: ' + $templatePath)
 }
 
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $outDirSpec = 'input\briefs'
+} else {
+    $outDirSpec = $OutDir
+}
+
 try {
-    $outDirPath = Resolve-OutDirPath -WorkspaceRoot $workspaceRoot -Path $OutDir
+    $outDirPath = Resolve-OutDirPath -BaseDir $currentDir -Path $outDirSpec
 } catch {
     Write-FailAndExit ('-OutDir 路径解析失败: ' + $_.Exception.Message)
 }

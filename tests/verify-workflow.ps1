@@ -2,7 +2,7 @@
 # 反重力指挥 DSH 规范工作台 · 自动化校验（Windows PowerShell 5.1 兼容）
 # 本文件必须保存为 UTF-8 with BOM，否则 PS 5.1 会把中文注释解析成乱码并报语法错误。
 #
-# 覆盖 20 项断言：
+# 覆盖 21 项断言：
 #   Case 1  scripts/*.ps1 与 tests/*.ps1 均为 UTF-8 BOM 且可被 PS 5.1 解析器解析；
 #           templates/*.md、docs/*.md、README.md、.dsh-project 为 UTF-8 无 BOM；
 #           .githooks/pre-commit 为 LF 换行且无 BOM
@@ -25,6 +25,7 @@
 #   Case 18 新增门禁回归：只读写操作拦截 / 合法 a..b.md 放行 / 章节倒序拦截 / 空 -WorkDir 兜底
 #   Case 19 派发前网关面板锁定模型校验（本地 HttpListener 模拟 /v1/models，未锁定模型 exit 53 / 已锁定放行 / 网关不可达降级）
 #   Case 20 通道自动回退（主模型 exit 124 后自动切换备选模型并成功，账本记录实际模型与回退标记）
+#   Case 21 插件打包安装与外部跨项目调用（install-plugin 产物 / 编码 / -Clean / new-brief 模板读取）
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
@@ -35,7 +36,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 
-$script:CaseTotal = 20
+$script:CaseTotal = 21
 $script:CasePassed = 0
 $script:CaseFailed = 0
 
@@ -3042,6 +3043,383 @@ exit 9
     Write-CaseVerdict -Index 20 -Title $title -Ok $ok
 }
 
+# ---------------------------------------------------------------- Case 21
+
+function Test-Case21 {
+    $title = '插件打包安装与外部跨项目调用（产物 / 编码 / 任务书）'
+    Write-CaseHeader -Index 21 -Title $title
+
+    $installerPath = Join-Path $repoRoot 'scripts\install-plugin.ps1'
+    if (-not [System.IO.File]::Exists($installerPath)) {
+        Write-Detail ('[FAIL] 安装脚本不存在: ' + $installerPath)
+        Write-CaseVerdict -Index 21 -Title $title -Ok $false
+        return
+    }
+
+    $tempRoot = Join-Path $env:TEMP ('dsh-plugin-install-' + [guid]::NewGuid().ToString('N'))
+    $targetDir = Join-Path $tempRoot 'dsh-workbench'
+    $businessDir = Join-Path $tempRoot 'external-business'
+    $pushed = $false
+    $ok = $false
+
+    try {
+        [void][System.IO.Directory]::CreateDirectory($businessDir)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $businessDir '.dsh-project'), '外部业务项目', $utf8NoBom)
+
+        Write-Detail ('[INFO] 临时安装目录: ' + $targetDir)
+        Write-Detail ('[INFO] 模拟外部业务目录: ' + $businessDir)
+
+        $installArgs = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $installerPath,
+            '-TargetDir', $targetDir
+        )
+        $installResult = Invoke-PowerShellChild -ArgumentList $installArgs
+
+        if ($installResult.ExitCode -ne 0) {
+            Write-Detail ('[FAIL] install-plugin.ps1 返回 exit ' + $installResult.ExitCode + '（预期 0）')
+            foreach ($line in @(($installResult.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [install] ' + $line.Trim())
+            }
+            Write-CaseVerdict -Index 21 -Title $title -Ok $false
+            return
+        }
+
+        Write-Detail '[PASS] install-plugin.ps1 返回 exit 0'
+        $allOk = $true
+
+        # 1) 安装产物齐全：插件清单、规则、技能、脚本与模板。
+        $requiredArtifacts = @(
+            'plugin.json',
+            'README.md',
+            'rules\AGENTS.md',
+            'skills\dsh-workbench\SKILL.md',
+            'skills\dsh-workbench\scripts\new-brief.ps1',
+            'skills\dsh-workbench\scripts\validate-brief.ps1',
+            'skills\dsh-workbench\scripts\build-repomap.ps1',
+            'skills\dsh-workbench\scripts\dispatch-dsh.ps1',
+            'skills\dsh-workbench\scripts\verify-delivery.ps1',
+            'skills\dsh-workbench\templates\task-brief.template.md',
+            'skills\dsh-workbench\templates\scout-brief.template.md'
+        )
+
+        $missingArtifacts = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($relPath in $requiredArtifacts) {
+            $fullPath = Join-Path $targetDir $relPath
+            if (-not [System.IO.File]::Exists($fullPath)) {
+                $missingArtifacts.Add($relPath)
+            }
+        }
+
+        if ($missingArtifacts.Count -eq 0) {
+            Write-Detail ('[PASS] 安装产物齐全（核对 ' + $requiredArtifacts.Count + ' 个关键文件）')
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 缺少安装产物: ' + ($missingArtifacts -join ', '))
+        }
+
+        # 2) 脚本同步完整，且安装脚本自身不得被复制进技能脚本目录。
+        $expectedScripts = @(
+            Get-ChildItem -LiteralPath (Join-Path $repoRoot 'scripts') -Filter '*.ps1' -File |
+                Where-Object { $_.Name -ne 'install-plugin.ps1' }
+        )
+        $installedScripts = @(
+            Get-ChildItem -LiteralPath (Join-Path $targetDir 'skills\dsh-workbench\scripts') -Filter '*.ps1' -File
+        )
+
+        $missingScripts = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($scriptFile in $expectedScripts) {
+            $installedPath = Join-Path (Join-Path $targetDir 'skills\dsh-workbench\scripts') $scriptFile.Name
+            if (-not [System.IO.File]::Exists($installedPath)) {
+                $missingScripts.Add($scriptFile.Name)
+            }
+        }
+
+        $selfInstalled = [System.IO.File]::Exists((Join-Path $targetDir 'skills\dsh-workbench\scripts\install-plugin.ps1'))
+        if (($missingScripts.Count -eq 0) -and ($installedScripts.Count -eq $expectedScripts.Count) -and (-not $selfInstalled)) {
+            Write-Detail ('[PASS] 脚本同步完整（' + $installedScripts.Count + ' 个，已排除 install-plugin.ps1）')
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] 脚本同步异常（缺少: ' + ($missingScripts -join ', ') + '；实际 ' + $installedScripts.Count + ' 个；安装脚本被复制: ' + $selfInstalled + '）')
+        }
+
+        # 3) plugin.json：无 BOM、可解析、字段严格白名单。
+        $jsonPath = Join-Path $targetDir 'plugin.json'
+        $jsonCheck = Test-Utf8NoBomFile -Path $jsonPath
+        $jsonOk = $false
+
+        if (-not $jsonCheck.Ok) {
+            Write-Detail ('[FAIL] plugin.json 编码不合规: ' + $jsonCheck.Reason)
+        } else {
+            try {
+                $jsonText = [System.IO.File]::ReadAllText($jsonPath, [System.Text.Encoding]::UTF8)
+                $jsonMeta = $jsonText | ConvertFrom-Json
+
+                $allowedFields = @('name', 'displayName', 'version', 'description', 'author', 'suggestedPrompts')
+                $actualFields = @($jsonMeta.PSObject.Properties | ForEach-Object { $_.Name })
+                $extraFields = @($actualFields | Where-Object { $allowedFields -notcontains $_ })
+                $missingFields = @($allowedFields | Where-Object { $actualFields -notcontains $_ })
+                $prompts = @($jsonMeta.suggestedPrompts)
+                $promptsOk = ($prompts.Count -eq 3)
+                foreach ($prompt in $prompts) {
+                    if ([string]::IsNullOrWhiteSpace([string]$prompt) -or (([string]$prompt) -notmatch '[\u4e00-\u9fa5]')) {
+                        $promptsOk = $false
+                    }
+                }
+
+                $jsonOk = (($jsonMeta.name -eq 'dsh-workbench') -and
+                    ($jsonMeta.displayName -eq '反重力指挥 DSH 工作台') -and
+                    ($jsonMeta.version -eq '1.0.0') -and
+                    ($jsonMeta.author -eq 'local') -and
+                    ($extraFields.Count -eq 0) -and
+                    ($missingFields.Count -eq 0) -and
+                    $promptsOk)
+
+                if ($jsonOk) {
+                    Write-Detail '[PASS] plugin.json 可解析、字段白名单合规、suggestedPrompts 为 3 条中文指令'
+                } else {
+                    Write-Detail ('[FAIL] plugin.json 字段异常（多余: ' + ($extraFields -join ', ') + '；缺少: ' + ($missingFields -join ', ') + '；prompts=' + $prompts.Count + '）')
+                }
+            } catch {
+                Write-Detail ('[FAIL] plugin.json 解析失败: ' + $_.Exception.Message)
+            }
+        }
+
+        if (-not $jsonOk) {
+            $allOk = $false
+        }
+
+        # 4) rules/AGENTS.md：≤10 行、无 frontmatter、指向技能与业务锚点。
+        $agentsPath = Join-Path $targetDir 'rules\AGENTS.md'
+        $agentsOk = $false
+        if ([System.IO.File]::Exists($agentsPath)) {
+            $agentsLines = @([System.IO.File]::ReadAllLines($agentsPath, [System.Text.Encoding]::UTF8))
+            $agentsText = ($agentsLines -join "`n")
+            $noFrontMatter = ($agentsLines.Count -eq 0) -or ($agentsLines[0].Trim() -ne '---')
+            $agentsOk = (($agentsLines.Count -le 10) -and $noFrontMatter -and
+                (Test-TextContains -Text $agentsText -Expected 'dsh-workbench') -and
+                (Test-TextContains -Text $agentsText -Expected '.dsh-project'))
+
+            if ($agentsOk) {
+                Write-Detail ('[PASS] rules/AGENTS.md 精简合规（' + $agentsLines.Count + ' 行、无 frontmatter）')
+            } else {
+                Write-Detail ('[FAIL] rules/AGENTS.md 不合规（行数=' + $agentsLines.Count + '，无 frontmatter=' + $noFrontMatter + '）')
+            }
+        } else {
+            Write-Detail '[FAIL] rules/AGENTS.md 不存在'
+        }
+
+        if (-not $agentsOk) {
+            $allOk = $false
+        }
+
+        # 5) SKILL.md：YAML frontmatter、插件脚本路径、5 步工作流、模型分层、exit 126 与 BOM 红线。
+        $skillPath = Join-Path $targetDir 'skills\dsh-workbench\SKILL.md'
+        $skillOk = $false
+        if ([System.IO.File]::Exists($skillPath)) {
+            $skillText = [System.IO.File]::ReadAllText($skillPath, [System.Text.Encoding]::UTF8)
+            $skillLines = @($skillText -split '\r\n|\n|\r')
+            $frontEnd = -1
+            if (($skillLines.Count -gt 1) -and ($skillLines[0].Trim() -eq '---')) {
+                for ($i = 1; $i -lt $skillLines.Count; $i++) {
+                    if ($skillLines[$i].Trim() -eq '---') {
+                        $frontEnd = $i
+                        break
+                    }
+                }
+            }
+
+            $frontMatter = ''
+            if ($frontEnd -gt 0) {
+                $frontMatter = @($skillLines[1..($frontEnd - 1)]) -join "`n"
+            }
+
+            $frontMatterOk = ($frontMatter -match '(?m)^name:\s*dsh-workbench\s*$') -and
+                ($frontMatter -match '(?m)^description:\s*\S')
+
+            $bodyOk = $skillText.Contains('$HOME/.gemini/config/plugins/dsh-workbench/skills/dsh-workbench/scripts/') -and
+                $skillText.Contains('auto/deepseek-v4.1-flash') -and
+                $skillText.Contains('workbuddy/hy4flash-free') -and
+                $skillText.Contains('codex/gpt-6-luna') -and
+                $skillText.Contains('exit 126') -and
+                $skillText.Contains('BOM')
+
+            $skillOk = ($frontMatterOk -and $bodyOk)
+
+            if ($skillOk) {
+                Write-Detail '[PASS] SKILL.md frontmatter、脚本路径、模型分层、exit 126 与 BOM 红线齐全'
+            } else {
+                Write-Detail ('[FAIL] SKILL.md 内容不完整（frontmatter=' + $frontMatterOk + '，正文关键项=' + $bodyOk + '）')
+            }
+        } else {
+            Write-Detail '[FAIL] skills/dsh-workbench/SKILL.md 不存在'
+        }
+
+        if (-not $skillOk) {
+            $allOk = $false
+        }
+
+        # 6) 全部 .md 无 BOM；全部 .ps1 有 BOM 且通过 PS 5.1 语法解析。
+        $mdFiles = @(Get-ChildItem -LiteralPath $targetDir -Recurse -Filter '*.md' -File)
+        $badMd = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($mdFile in $mdFiles) {
+            $mdCheck = Test-Utf8NoBomFile -Path $mdFile.FullName
+            if (-not $mdCheck.Ok) {
+                $badMd.Add($mdFile.FullName + ' (' + $mdCheck.Reason + ')')
+            }
+        }
+
+        if (($mdFiles.Count -gt 0) -and ($badMd.Count -eq 0)) {
+            Write-Detail ('[PASS] 安装目录全部 .md 为 UTF-8 无 BOM（' + $mdFiles.Count + ' 个）')
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] .md 编码不合规: ' + ($badMd -join '; '))
+        }
+
+        $psFiles = @(Get-ChildItem -LiteralPath $targetDir -Recurse -Filter '*.ps1' -File)
+        $badPs = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($psFile in $psFiles) {
+            $bomOk = $false
+            try {
+                $bytes = [System.IO.File]::ReadAllBytes($psFile.FullName)
+                $bomOk = (($bytes.Length -ge 3) -and ($bytes[0] -eq 0xEF) -and ($bytes[1] -eq 0xBB) -and ($bytes[2] -eq 0xBF))
+            } catch {
+                $bomOk = $false
+            }
+
+            $parseOk = $false
+            if ($bomOk) {
+                try {
+                    $tokens = $null
+                    $parseErrors = $null
+                    [void][System.Management.Automation.Language.Parser]::ParseFile(
+                        $psFile.FullName,
+                        [ref]$tokens,
+                        [ref]$parseErrors
+                    )
+                    if (($null -eq $parseErrors) -or (@($parseErrors).Count -eq 0)) {
+                        $parseOk = $true
+                    }
+                } catch {
+                    $parseOk = $false
+                }
+            }
+
+            if (-not ($bomOk -and $parseOk)) {
+                $badPs.Add($psFile.Name + ' (BOM=' + $bomOk + ', Parse=' + $parseOk + ')')
+            }
+        }
+
+        if (($psFiles.Count -gt 0) -and ($badPs.Count -eq 0)) {
+            Write-Detail ('[PASS] 安装目录全部 .ps1 带 BOM 且语法解析通过（' + $psFiles.Count + ' 个）')
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] .ps1 编码或语法不合规: ' + ($badPs -join '; '))
+        }
+
+        # 7) 外部业务目录调用插件内 new-brief.ps1：任务书落到业务目录且能读取插件模板。
+        $pluginNewBrief = Join-Path $targetDir 'skills\dsh-workbench\scripts\new-brief.ps1'
+        Push-Location -LiteralPath $businessDir
+        $pushed = $true
+        $briefArgs = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $pluginNewBrief,
+            '-Type', 'task',
+            '-Name', '外部验收',
+            '-Goal', '验证插件模板与业务目录落盘'
+        )
+        $briefResult = Invoke-PowerShellChild -ArgumentList $briefArgs
+        Pop-Location
+        $pushed = $false
+
+        $briefOk = $false
+        if ($briefResult.ExitCode -eq 0) {
+            $briefDir = Join-Path $businessDir 'input\briefs'
+            $generated = @()
+            if ([System.IO.Directory]::Exists($briefDir)) {
+                $generated = @(Get-ChildItem -LiteralPath $briefDir -Filter '*-外部验收.md' -File)
+            }
+
+            if ($generated.Count -eq 1) {
+                $briefText = [System.IO.File]::ReadAllText($generated[0].FullName, [System.Text.Encoding]::UTF8)
+                $briefText = $briefText.TrimStart([char]0xFEFF)
+                $briefEncoding = Test-Utf8NoBomFile -Path $generated[0].FullName
+                $sectionsOk = $true
+                foreach ($section in @('# 任务目标', '# 允许改动文件白名单', '# 禁止触碰边界', '# 指定验收命令')) {
+                    if (-not (Test-TextContains -Text $briefText -Expected $section)) {
+                        $sectionsOk = $false
+                    }
+                }
+
+                $briefOk = ($briefEncoding.Ok -and
+                    (Test-TextContains -Text $briefText -Expected '验证插件模板与业务目录落盘') -and
+                    (Test-TextContains -Text $briefText -Expected '<!-- 用法：整份复制为新任务书') -and
+                    $sectionsOk)
+
+                if ($briefOk) {
+                    Write-Detail ('[PASS] 外部业务目录生成任务书并读取插件模板: ' + $generated[0].Name)
+                } else {
+                    Write-Detail ('[FAIL] 任务书内容或编码异常（模板标记/章节/Goal/无 BOM=' + $briefOk + '）')
+                }
+            } else {
+                Write-Detail ('[FAIL] 业务目录未生成唯一任务书（实际 ' + $generated.Count + ' 个，目录: ' + $briefDir + '）')
+            }
+        } else {
+            Write-Detail ('[FAIL] 插件内 new-brief.ps1 返回 exit ' + $briefResult.ExitCode + '（预期 0）')
+        }
+
+        if (-not $briefOk) {
+            $allOk = $false
+            foreach ($line in @(($briefResult.Output -split '\r\n|\n|\r') | Where-Object { $_.Trim().Length -gt 0 })) {
+                Write-Detail ('  [new-brief] ' + $line.Trim())
+            }
+        }
+
+        # 8) -Clean 移除旧产物后仍能完整重装。
+        $stalePath = Join-Path $targetDir 'stale-from-old-install.txt'
+        [System.IO.File]::WriteAllText($stalePath, 'stale', $utf8NoBom)
+        $cleanArgs = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $installerPath,
+            '-TargetDir', $targetDir,
+            '-Clean'
+        )
+        $cleanResult = Invoke-PowerShellChild -ArgumentList $cleanArgs
+        $cleanSkillPath = Join-Path $targetDir 'skills\dsh-workbench\SKILL.md'
+
+        if (($cleanResult.ExitCode -eq 0) -and (-not [System.IO.File]::Exists($stalePath)) -and [System.IO.File]::Exists($cleanSkillPath)) {
+            Write-Detail '[PASS] -Clean 清理旧产物后完整重装（exit 0）'
+        } else {
+            $allOk = $false
+            Write-Detail ('[FAIL] -Clean 重装异常（exit=' + $cleanResult.ExitCode + '，旧产物仍存在=' + [System.IO.File]::Exists($stalePath) + '）')
+        }
+
+        $ok = $allOk
+    } catch {
+        Write-Detail ('[FAIL] 用例执行异常: ' + $_.Exception.Message)
+        $ok = $false
+    } finally {
+        if ($pushed) {
+            Pop-Location
+        }
+
+        if ([System.IO.Directory]::Exists($tempRoot)) {
+            try {
+                [System.IO.Directory]::Delete($tempRoot, $true)
+                Write-Detail ('[INFO] 临时安装与业务目录已清理: ' + $tempRoot)
+            } catch {
+                Write-Detail ('[WARN] 临时目录清理失败: ' + $_.Exception.Message)
+            }
+        }
+    }
+
+    Write-CaseVerdict -Index 21 -Title $title -Ok $ok
+}
+
 # ---------------------------------------------------------------- 主流程
 
 Write-Output '============================================================'
@@ -3072,6 +3450,7 @@ try {
     Test-Case18
     Test-Case19
     Test-Case20
+    Test-Case21
 } catch {
     Write-Output ''
     Write-Output ('[ERROR] 主流程异常: ' + $_.Exception.Message)

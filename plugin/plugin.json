@@ -1,0 +1,12 @@
+{
+  "name": "dsh-workbench",
+  "displayName": "反重力指挥 DSH 工作台",
+  "version": "1.0.0",
+  "description": "把需求拆解、四段式任务书、DSH 看板派发与交付验收固化为可校验的插件工作流。",
+  "author": "local",
+  "suggestedPrompts": [
+    "帮我把这个需求拆成可派发的 DSH 任务书",
+    "生成当前仓库的骨架地图与上下文包",
+    "按验收清单检查这次交付是否达标"
+  ]
+}

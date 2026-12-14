@@ -18,7 +18,8 @@
 | `scripts/run-compact-cmd.ps1` | 压缩长命令输出：通过 ≤15 行 / 失败 ≤40 行，聚焦失败上下文 |
 | `scripts/verify-delivery.ps1` | 两阶段验收：白名单/BOM/语法/锚点硬校验 + `-DispatchReview` 跨模型复核 |
 | `scripts/summarize-runs.ps1` | 账本汇总：阶段总览、二线升级留痕、Token 统计、`/compact` 建议 |
-| `tests/verify-workflow.ps1` | 20 项回归校验（编码、BOM/LF、锚点、模板、反例、门禁、DryRun、批量、worktree、面板锁定校验、自动回退、账本） |
+| `scripts/install-plugin.ps1` | 将 `plugin/` 与最新脚本/模板一键同步安装到 `~/.gemini/config/plugins/dsh-workbench` |
+| `tests/verify-workflow.ps1` | 21 项回归校验（编码、BOM/LF、锚点、模板、反例、门禁、DryRun、批量、worktree、面板校验、回退、插件安装与跨项目调用） |
 
 ## 看板锚点 `.dsh-project`
 - 位于工作区根目录，首行即看板项目名：`反重力指挥dsh`（长度 8，≤ 60）。
@@ -27,7 +28,7 @@
 
 ## 校验与派发
 ```powershell
-# 全量回归：期望末行 [SUMMARY] 20/20 passed，exit 0；任一失败 exit 1
+# 全量回归：期望末行 [SUMMARY] 21/21 passed，exit 0；任一失败 exit 1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\verify-workflow.ps1
 
 # 生成骨架地图与任务书，再预览派发参数（不拉起看板）
